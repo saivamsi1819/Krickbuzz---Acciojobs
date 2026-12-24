@@ -1,0 +1,6 @@
+{
+  "name": "Krikbuzz Live",
+  "description": "A simple webpage featuring the Krikbuzz Live heading.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
