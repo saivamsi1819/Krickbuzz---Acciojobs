@@ -22,6 +22,7 @@ import {
   listVisibleMatches,
   recordDeliveryTransaction,
 } from '../services/match/index.ts';
+import { getAiUsageStatus } from '../services/ai/index.ts';
 import { generateDeterministicDelivery } from '../services/simulator/index.ts';
 import type { DemoMatchSimulator } from '../services/simulator/index.ts';
 
@@ -29,7 +30,18 @@ const MATCH_ID_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/;
 
 export interface MatchesRouterDeps {
   readonly getDbPool: () => pg.Pool;
-  readonly env: Pick<ServerEnv, 'jwtSecret' | 'demoMatchId' | 'nodeEnv'>;
+  readonly env: Pick<ServerEnv, 'jwtSecret' | 'demoMatchId' | 'nodeEnv'> &
+    Partial<
+      Pick<
+        ServerEnv,
+        | 'geminiApiKey'
+        | 'geminiCommentaryModel'
+        | 'geminiCommentaryFallbackModels'
+        | 'geminiQaModel'
+        | 'geminiQaFallbackModels'
+        | 'aiPolicy'
+      >
+    >;
   readonly getSimulator?: () => DemoMatchSimulator | null;
   readonly getRealtimeStatus?: () => RealtimeStatusResponse;
   readonly startNewDemoMatch?: () => Promise<StartNewDemoMatchResponse>;
@@ -127,8 +139,19 @@ export function createMatchesRouter(deps: MatchesRouterDeps): Router {
   if (deps.env.nodeEnv !== 'production' && deps.startNewDemoMatch) {
     router.get('/dev/demo-match/audit', async (_req, res, next) => {
       try {
-        const audit = await inspectDemoMatchesAudit(deps.getDbPool(), deps.env.demoMatchId);
-        res.status(200).json(audit);
+        const pool = deps.getDbPool();
+        const audit = await inspectDemoMatchesAudit(pool, deps.env.demoMatchId);
+        const aiUsage = deps.env.aiPolicy
+          ? await getAiUsageStatus(pool, {
+              policy: deps.env.aiPolicy,
+              commentaryModel: deps.env.geminiCommentaryModel ?? 'unknown',
+              commentaryFallbackModels: deps.env.geminiCommentaryFallbackModels,
+              qaModel: deps.env.geminiQaModel ?? 'unknown',
+              qaFallbackModels: deps.env.geminiQaFallbackModels,
+              geminiConfigured: Boolean(deps.env.geminiApiKey),
+            }).catch(() => null)
+          : null;
+        res.status(200).json({ ...audit, aiUsage });
       } catch (err) {
         next(err);
       }

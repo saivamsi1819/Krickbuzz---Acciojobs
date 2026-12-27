@@ -1,154 +1,383 @@
 # Krikbuzz Live
 
-Krikbuzz Live is a real-time cricket match centre built as a modular monolith over a single public origin. It will feature a continuously running server-driven demo match (`matchId: "demo"`), live scoreboard, ball-by-ball feed, authentication, predictions, leaderboard, fan chat, AI commentary, and grounded match Q&A.
+A full-stack, real-time cricket match centre featuring automated match simulation, WebSocket ball-by-ball streaming, Redis Pub/Sub cross-instance fanout, over-by-over fan predictions, match chat, and budget-controlled AI commentary and Match Q&A.
 
-The entire project is designed to be free to build, test, and deploy without paid services, credit cards, billing activation, or paid API usage.
+---
 
-## Architecture Summary
+## Table of Contents
 
-- **Frontend:** React 19, TypeScript, Vite, Tailwind CSS v4 (mobile-first responsive UI)
-- **Backend:** Node.js 22, Express 4, TypeScript, native WebSockets (`ws`) at `/ws`
-- **Database:** Supabase Free PostgreSQL accessed strictly from the backend via a `pg` connection pool
-- **AI (Stage 4 Optimized):** Hybrid commentary (instant deterministic on every delivery + selective Gemini Flash-Lite `gemini-3.5-flash-lite` upgrade for key events) and grounded Match Q&A (zero-quota factual + cached Gemini Flash `gemini-helium`) behind a backend service abstraction with shared PostgreSQL budgets and deterministic fallbacks
-- **Hosting:** Render Free Web Service serving both the built React app and the backend REST/WebSocket server from one origin
+- [Project Overview](#project-overview)
+- [Features](#features)
+- [Technology Stack](#technology-stack)
+- [System Requirements](#system-requirements)
+- [Environment Configuration](#environment-configuration)
+- [Installation and Local Development](#installation-and-local-development)
+- [API Overview](#api-overview)
+- [Testing](#testing)
+- [Deployment](#deployment)
+- [Project Structure](#project-structure)
+- [Future Improvements](#future-improvements)
 
-See the authoritative documentation in `docs/`:
+---
 
-- [Project Plan](docs/PROJECT_PLAN.md)
-- [Architecture](docs/ARCHITECTURE.md)
-- [Design Decisions](docs/DESIGN_DECISIONS.md)
-- [API Contract](docs/API_CONTRACT.md)
-- [Database Plan](docs/DATABASE.md)
-- [Continuity](docs/CONTINUITY.md)
+## Project Overview
 
-## Prerequisites
+**Krikbuzz Live** is a single-service, full-stack web application designed to deliver a live cricket viewing and interactive fan experience:
 
-- Node.js `>= 22`
-- npm `>= 10`
-- A free Supabase PostgreSQL connection string (`DATABASE_URL`) — required starting in Stage 1 for persistence; Stage 0 boots without a live database connection.
-- A free-tier Gemini API key (`GEMINI_API_KEY`) — optional, used in Stage 4 with deterministic fallback when unset or quota-exhausted.
+- **Single-Origin Production Architecture:** An Express + Node.js HTTP server serves REST APIs under `/api`, upgrades WebSocket connections on `/ws`, and serves the compiled React + Vite production bundle from `dist/`.
+- **Continuous Live Action:** A built-in deterministic cricket match simulator runs a 10-over-per-side match loop, persists deliveries to PostgreSQL, settles fan predictions on over boundaries, and automatically rotates into a fresh fixture once a match completes.
+- **Resilient AI Integration:** Google Gemini powers selective commentary upgrades and cricket Match Q&A through a multi-model fallback router with strict daily/per-match database budgets and deterministic fallbacks so core match features never break on API outages or quota exhaustion.
 
-## Setup
+---
 
-1. Install dependencies:
+## Features
+
+- **Real-Time Cricket Scores:** Live match header and full batting/bowling scorecard (`src/services/scorecard.ts`) with runs, wickets, overs, current run rate (CRR), required run rate (RRR), chase targets, active batters, current bowler, and a dual-innings score trajectory chart (`src/services/trajectory.ts`).
+- **Ball-by-Ball Match Updates:** Ordered `seq`-indexed delivery feed with boundary, six, extra (`wide`, `no_ball`, `bye`, `leg_bye`), and wicket summaries delivered in real time over WebSockets with sequence-based reconnect replay.
+- **Automated Demo Match Simulator:** Weighted probabilistic cricket delivery generator (`DemoMatchSimulator`) running on a 4-second cadence (`4000 ms`) across two 10-over innings with realistic batter/bowler rotation, extras, wickets, target chasing, and match completion.
+- **Automatic Demo Match Rotation:** When the active demo match reaches `completed`, the server creates and starts a new demo match from a 6-fixture pool (`DEMO_FIXTURES`), broadcasts a `demo:rotated` event, and updates connected clients without overwriting completed match records.
+- **Demo Match History & Retention:** Preserves **1 active demo match** and at most the **2 most recently completed demo matches** in PostgreSQL (and returns them in `GET /api/matches`), pruning older demo matches and their dependent records under an advisory transaction lock while leaving any non-demo matches untouched.
+- **AI-Powered Ball-by-Ball Commentary:** Two-phase commentary pipeline that immediately stores and broadcasts deterministic commentary for every delivery, then selectively upgrades high-signal events (wickets, milestones, fours, sixes, innings breaks, match results, and optional over summaries) via Gemini.
+- **Cricket-Focused AI Match Q&A:** Interactive assistant in the match centre (`MatchQaPanel`) that classifies user questions into five categories (`GREETING`, `OUT_OF_SCOPE`, `MATCH_FACTUAL`, `CRICKET_GENERAL`, `MATCH_ANALYSIS`), isolates user text against prompt injection, caches state-fingerprinted answers, and enforces per-user rate limits.
+- **Deterministic Responses & Gemini Fallback:** Multi-model fallback router (`gemini-3.5-flash-lite` -> `gemini-3.1-flash-lite` -> `gemini-flash-lite-latest` by default for Q&A), model-level failure cooldowns, PostgreSQL advisory-locked budget quotas, and deterministic cricket answers when AI budgets are exhausted or Gemini is unavailable.
+- **User Authentication & Authorization:** Email/password signup and login backed by `bcryptjs` password hashing and HS256 JWT tokens (`jsonwebtoken`), supporting `fan` and `admin` roles plus a CLI admin promotion script (`npm run admin:promote`).
+- **Match Predictions:** Authenticated fans predict the run bucket (`0-5`, `6-10`, `11+`) for upcoming overs; completed overs automatically settle predictions and award `10` points for correct picks.
+- **Leaderboards:** Per-match fan leaderboard ranked by total points awarded, number of settled predictions, wins, and earliest submission time.
+- **Fan Chat:** Live match chat with message persistence, profanity/length moderation (up to 300 characters), and sliding-window per-user rate limiting.
+- **WebSocket-Based Live Updates:** Native `ws` WebSocket hub at `/ws` supporting `match:snapshot`, `ball`, `commentary:added`, `prediction:settled`, `chat:message`, `demo:reset`, `demo:rotated`, `replay:complete`, and 30-second heartbeats.
+- **Redis Pub/Sub for Cross-Instance Communication:** Dedicated publisher and subscriber `node-redis` clients broadcasting match, chat, prediction, commentary, and demo lifecycle events across server instances, with message deduplication and graceful local-only fallback when Redis is unavailable in development.
+
+---
+
+## Technology Stack
+
+| Layer | Technologies |
+| --- | --- |
+| **Frontend** | React 19, TypeScript, Vite 8 (`@vitejs/plugin-react`), Tailwind CSS v4 (`@tailwindcss/vite`), Lucide React (`lucide-react`) |
+| **Backend** | Node.js 22+, Express 4, `ws` (WebSockets), `bcryptjs`, `jsonwebtoken`, `dotenv`, `tsx` (dev/CLI TypeScript runner) |
+| **Database** | PostgreSQL (Supabase-compatible via `pg`), versioned SQL migrations (`server/db/migrations/001`–`005`), PostgreSQL advisory locks, Row-Level Security (RLS) enabled |
+| **Real-Time Communication** | Native WebSockets (`/ws`) + Redis Pub/Sub (`redis` v6 / `node-redis`) |
+| **AI Integration** | Google Gemini API via `@google/genai` (`ai.interactions.create`), custom fallback router, PostgreSQL usage/fallback tracking |
+| **Deployment & Infrastructure** | Render Web Service (single Node.js process), Supabase PostgreSQL, Redis, `npm` (`package-lock.json` with Linux optional native bindings) |
+
+---
+
+## System Requirements
+
+- **Node.js:** `22.x` or newer (required in production because `npm start` executes `NODE_ENV=production node server.ts` using Node's native TypeScript type-stripping; `@types/node` `^22.14.0`).
+- **npm:** `10.x` or newer, with optional dependencies enabled (`--include=optional`) for native Tailwind Oxide, Lightning CSS, and Rolldown bindings.
+- **PostgreSQL:** PostgreSQL 15+ (e.g., Supabase PostgreSQL) accessible via `DATABASE_URL`.
+- **Redis:** Redis 6+ accessible via `REDIS_URL`. Mandatory when `NODE_ENV=production`; optional in local development (falls back to single-instance in-memory WebSocket broadcast).
+- **Google Gemini API Key (Optional):** Required only for live AI commentary upgrades and Gemini-backed Q&A; deterministic commentary and fallbacks work without a key.
+
+---
+
+## Environment Configuration
+
+Copy `.env.example` to `.env` for local development, or configure the variables in your hosting platform's environment settings. **Never commit `.env` or secret values to source control.**
+
+### Core Server, Database, Redis & Auth
+
+| Variable | Required | Default | Where Configured | Purpose |
+| --- | --- | --- | --- | --- |
+| `PORT` | No | `3000` | `.env` / Render | HTTP and WebSocket server listening port (`0.0.0.0`). |
+| `NODE_ENV` | No | `development` | `.env` / `npm start` | Controls Vite middleware (`development`) vs static `dist/` serving and mandatory Redis check (`production`). |
+| `APP_URL` | No | `http://localhost:3000` | `.env` / Render | Base application URL reserved in environment config (`.env.example`). |
+| `DATABASE_URL` | **Yes** | — | `.env` / Render | PostgreSQL connection string (e.g., Supabase pooler or direct URI). |
+| `DATABASE_SSL` | No | `auto` | `.env` / Render | SSL mode (`auto`, `true`, `false`). `auto` enables TLS for non-local hostnames. |
+| `DATABASE_SSL_CA` | No | — | Render | Inline PEM CA certificate for PostgreSQL TLS verification. |
+| `DATABASE_SSL_CA_PATH` | No | — | `.env` / Render | File path to a PEM CA certificate for PostgreSQL TLS verification. |
+| `DATABASE_SSL_REJECT_UNAUTHORIZED` | No | `true` | `.env` / Render | Set to `false` only if using a self-signed certificate without a CA bundle. |
+| `REDIS_URL` | **Yes in prod** | — | `.env` / Render | Redis connection URL. Enforced at startup when `NODE_ENV=production`. |
+| `JWT_SECRET` | **Yes (for auth)** | — | `.env` / Render | HS256 signing secret for auth JWTs (minimum 32 characters). |
+| `JWT_EXPIRES_IN` | No | `24h` | `.env` / Render | JWT expiration duration passed to `jsonwebtoken`. |
+| `DEMO_MATCH_ID` | No | `demo` | `.env` / Render | Base prefix ID used to identify, restore, and rotate demo matches. |
+
+### AI & Gemini Configuration
+
+| Variable | Required | Default | Where Configured | Purpose |
+| --- | --- | --- | --- | --- |
+| `GEMINI_API_KEY` | No | — | `.env` / Render | Server-side Google Gemini API key. Never exposed to the browser. |
+| `GEMINI_MODEL` | No | `gemini-3.5-flash-lite` | `.env` / Render | Legacy fallback model identifier if feature-specific model vars are omitted. |
+| `GEMINI_COMMENTARY_MODEL` | No | `gemini-3.5-flash-lite` | `.env` / Render | Primary Gemini model used for ball-by-ball commentary upgrades. |
+| `GEMINI_COMMENTARY_FALLBACK_MODELS` | No | *(empty)* | `.env` / Render | Comma-separated fallback models for commentary upgrades. |
+| `GEMINI_QA_MODEL` | No | `gemini-3.5-flash-lite` | `.env` / Render | Primary Gemini model used for Match Q&A. |
+| `GEMINI_QA_FALLBACK_MODELS` | No | `gemini-3.1-flash-lite,gemini-flash-lite-latest` | `.env` / Render | Comma-separated ordered fallback models for Match Q&A. |
+| `AI_COMMENTARY_ENABLED` | No | `true` | `.env` / Render | Master switch for Gemini commentary generation (`true`/`false`). |
+| `AI_OVER_SUMMARIES_ENABLED` | No | `false` | `.env` / Render | Enables AI commentary generation at the end of non-milestone overs. |
+| `AI_MAX_COMMENTARY_PER_MATCH` | No | `30` | `.env` / Render | Maximum Gemini commentary calls allowed per match. |
+| `AI_MAX_QA_PER_MATCH` | No | `15` | `.env` / Render | Maximum Gemini Q&A calls allowed per match. |
+| `AI_MAX_DAILY_REQUESTS` | No | `400` | `.env` / Render | Global daily Gemini API request budget across all features. |
+| `AI_MAX_DAILY_COMMENTARY_REQUESTS` | No | `100` | `.env` / Render | Daily Gemini request sub-budget for commentary. |
+| `AI_MAX_DAILY_QA_REQUESTS` | No | `200` | `.env` / Render | Daily Gemini request sub-budget for Match Q&A. |
+| `AI_MIN_INTERVAL_MS` | No | `10000` | `.env` / Render | Minimum milliseconds between standard-priority Gemini commentary calls. |
+| `AI_COMMENTARY_MAX_OUTPUT_TOKENS` | No | `96` | `.env` / Render | Maximum output tokens requested per commentary upgrade. |
+| `AI_QA_MAX_OUTPUT_TOKENS` | No | `256` | `.env` / Render | Maximum output tokens requested per Q&A answer. |
+| `AI_MAX_FALLBACK_ATTEMPTS` | No | `2` | `.env` / Render | Maximum Gemini HTTP attempts (1 primary + fallbacks, clamped 1–5) per request. |
+
+---
+
+## Installation and Local Development
+
+1. **Clone and install dependencies:**
+
    ```bash
-   npm install
+   git clone <repository-url>
+   cd <repository-directory>
+   npm ci --include=optional
    ```
-2. Copy the environment template:
+
+2. **Create `.env` from `.env.example`:**
+
    ```bash
    cp .env.example .env
    ```
-3. Fill in server-only variables in `.env` as needed (never commit `.env` and never prefix secrets with `VITE_`).
 
-## Environment Variables
+   Populate `DATABASE_URL` and `JWT_SECRET` (at least 32 characters). Optionally add `REDIS_URL` and `GEMINI_API_KEY`.
 
-| Variable | Required | Scope | Purpose |
+3. **Run database migrations:**
+
+   ```bash
+   npm run db:migrate
+   ```
+
+   *(Note: `server.ts` also runs migrations automatically on startup once PostgreSQL is reachable.)*
+
+4. **Start the local development server:**
+
+   ```bash
+   npm run dev
+   ```
+
+   This starts Express on `http://localhost:3000` with Vite middleware mounted for HMR/frontend assets, the WebSocket hub at `ws://localhost:3000/ws`, and the demo match simulator.
+
+5. **Optional — Promote an existing user to admin:**
+
+   Sign up a user via the UI or `POST /api/auth/signup`, then run:
+
+   ```bash
+   npm run admin:promote -- user@example.com
+   ```
+
+### Available `npm` Scripts
+
+| Script | Command | Description |
+| --- | --- | --- |
+| `dev` | `tsx server.ts` | Runs the Express + Vite middleware + simulator server in development mode. |
+| `build` | `vite build` | Compiles the React frontend into `dist/` and copies `src/assets` (if present). |
+| `start` | `NODE_ENV=production node server.ts` | Starts the production Express server serving `dist/`, `/api`, `/ws`, and simulator. |
+| `preview` | `vite preview` | Previews the built Vite static bundle independently (no Express backend). |
+| `test` | `tsx --test tests/*.test.ts` | Executes all unit and integration-style test suites under `tests/`. |
+| `lint` | `tsc --noEmit` | Runs TypeScript type checking across frontend, shared, server, and test files. |
+| `db:migrate` | `tsx server/db/migrate.ts` | Applies pending SQL files in `server/db/migrations/` to `DATABASE_URL`. |
+| `admin:promote` | `tsx server/auth/promoteAdmin.ts` | Promotes a user email to `role = 'admin'` in PostgreSQL. |
+| `clean` | `rm -rf dist` | Deletes the frontend production build output directory. |
+
+---
+
+## API Overview
+
+All REST endpoints are mounted under `/api`. Authenticated routes expect an `Authorization: Bearer <jwt>` header.
+
+| Method | Endpoint | Auth | Purpose |
 | --- | --- | --- | --- |
-| `PORT` | No (default `3000`) | Server | HTTP/WebSocket listen port |
-| `NODE_ENV` | No (default `development`) | Server | `development`, `test`, or `production` |
-| `APP_URL` | No | Server | Public origin URL for self-referential links |
-| `DATABASE_URL` | Stage 1+ | Server only | Supabase Free PostgreSQL connection string |
-| `DATABASE_SSL` | No (auto for non-local) | Server only | Set `true`, `false`, or `auto` |
-| `DATABASE_SSL_CA` | Recommended (Supabase) | Server only | Inline PEM for `Supabase Root 2021 CA` (strict TLS) |
-| `DATABASE_SSL_CA_PATH` | Optional | Server only | File path to CA certificate PEM |
-| `DATABASE_SSL_REJECT_UNAUTHORIZED` | No (default `true`) | Server only | Explicit opt-in override only; keep `true` in production |
-| `REDIS_URL` | **Mandatory** (production) | Server only | Redis / Render Key Value connection URL (`redis://` or `rediss://`) for cross-instance Pub/Sub |
-| `JWT_SECRET` | Stage 1+ | Server only | Strong random secret (`>= 32` chars) for HS256 JWTs |
-| `JWT_EXPIRES_IN` | No (default `24h`) | Server only | JWT token lifetime |
-| `GEMINI_API_KEY` | Optional (Stage 4) | Server only | Gemini API free-tier key |
-| `GEMINI_MODEL` | No (legacy fallback) | Server only | Backward-compatible fallback if feature-specific primary model vars are unset |
-| `GEMINI_COMMENTARY_MODEL` | No (default `gemini-3.5-flash-lite`) | Server only | Single primary model ID for selective commentary upgrades |
-| `GEMINI_COMMENTARY_FALLBACK_MODELS` | No (empty) | Server only | Comma-separated fallback model IDs for commentary (tried sequentially only on recoverable errors) |
-| `GEMINI_QA_MODEL` | No (default `gemini-helium`) | Server only | Single primary model ID for open-ended Match Q&A |
-| `GEMINI_QA_FALLBACK_MODELS` | No (empty) | Server only | Comma-separated fallback model IDs for Match Q&A (tried sequentially only on recoverable errors) |
-| `AI_MAX_FALLBACK_ATTEMPTS` | No (default `2`, max `5`) | Server only | Max sequential fallback model attempts per request after primary failure |
-| `AI_COMMENTARY_ENABLED` | No (default `true`) | Server only | Master toggle for Gemini commentary upgrades (`false` = deterministic fallback only) |
-| `AI_OVER_SUMMARIES_ENABLED` | No (default `false`) | Server only | Optional toggle for end-of-over Gemini commentary upgrades |
-| `AI_MAX_COMMENTARY_PER_MATCH` | No (default `30`) | Server only | Hard per-match Gemini commentary request cap |
-| `AI_MAX_QA_PER_MATCH` | No (default `15`) | Server only | Hard per-match Gemini Q&A request cap |
-| `AI_MAX_DAILY_REQUESTS` | No (default `150`) | Server only | Global daily Gemini request cap across all backend instances (includes fallback attempts) |
-| `AI_MAX_DAILY_COMMENTARY_REQUESTS` | No (default `100`) | Server only | Daily Gemini commentary request cap (includes fallback attempts) |
-| `AI_MAX_DAILY_QA_REQUESTS` | No (default `50`) | Server only | Daily Gemini Q&A request cap (includes fallback attempts) |
-| `AI_MIN_INTERVAL_MS` | No (default `10000`) | Server only | Minimum interval between standard-priority Gemini commentary upgrades (high-priority events bypass) |
-| `AI_COMMENTARY_MAX_OUTPUT_TOKENS` | No (default `96`) | Server only | Output token cap for commentary upgrades |
-| `AI_QA_MAX_OUTPUT_TOKENS` | No (default `256`) | Server only | Output token cap for Match Q&A responses |
-| `DEMO_MATCH_ID` | No (default `demo`) | Server | Demo match ID prefix |
+| `GET` | `/api/health` | Public | Liveness check (`{ "status": "ok" }`). |
+| `GET` | `/api/realtime/status` | Public | Redis Pub/Sub connectivity, degraded mode status, and instance ID diagnostics. |
+| `POST` | `/api/auth/signup` | Public | Register a new `fan` user and return JWT + user profile. |
+| `POST` | `/api/auth/login` | Public | Authenticate by email/password and return JWT + user profile. |
+| `GET` | `/api/matches` | Public | List retained matches (non-demo + up to 2 recent completed demo + active demo). |
+| `GET` | `/api/matches/:id/balls` | Public | Fetch up to 500 deliveries since `?since=<seq>`. |
+| `POST` | `/api/matches/:id/simulate` | Admin JWT | Manually generate and persist a single delivery (`SimulateRequest`). |
+| `GET` | `/api/matches/:id/predictions/me` | JWT | Fetch the authenticated user's predictions for the match. |
+| `POST` | `/api/matches/:id/predictions` | JWT | Submit an over run-bucket prediction (`0-5`, `6-10`, `11+`). |
+| `GET` | `/api/matches/:id/leaderboard` | Public | Paginated match prediction leaderboard (`?limit=50&offset=0`). |
+| `GET` | `/api/matches/:id/chat` | Public | Paginated match chat messages (`?beforeId=<id>&limit=50`). |
+| `POST` | `/api/matches/:id/chat` | JWT | Post a moderated, rate-limited chat message to the match room. |
+| `GET` | `/api/matches/:id/commentary` | Public | Fetch up to 500 ball commentary entries since `?since=<seq>`. |
+| `POST` | `/api/matches/:id/qa` | JWT | Ask a match or cricket question (`?` -> `{ answer, source, groundedSeq, cached? }`). |
+| `GET` | `/api/admin/ai/usage` | Admin JWT | Inspect daily/per-match AI request logs, budgets, cooldowns, and fallback counts (`?matchId=`). |
+| `GET` | `/api/dev/demo-match/audit` | Public *(Dev only)* | Inspect demo match retention counts and AI usage (`404` in production). |
+| `POST` | `/api/dev/demo-match/reset` | Public *(Dev only)* | Manually rotate/start a fresh demo match (`404` in production). |
+| `WS` | `/ws` | Public | Live WebSocket stream (`?matchId=<id>&since=<seq>`) with replay and heartbeats. |
 
-## Commands
+### Example Requests and Responses
 
-| Command | Description |
-| --- | --- |
-| `npm run dev` | Start Express + WebSocket + Redis Pub/Sub + Simulator with Vite dev middleware on port 3000 |
-| `npm run build` | Build the React frontend into `dist/` |
-| `npm start` | Start the Node.js server serving `dist/`, `/api/*`, and `/ws` |
-| `npm run db:migrate` | Apply versioned transactional SQL migrations to PostgreSQL |
-| `npm run admin:promote -- <email>` | CLI-only: promote an existing registered user to `admin` |
-| `npm test` | Run automated tests (`node:test` via `tsx`) |
-| `npm run lint` | Type-check the codebase with `tsc --noEmit` |
-| `npm run clean` | Remove build artifacts (`dist/`) |
+**Sign up (`POST /api/auth/signup`)**
+
+```json
+// Request
+{
+  "name": "Aarav Sharma",
+  "email": "aarav@example.com",
+  "password": "secure-password-123"
+}
+
+// Response (201 Created)
+{
+  "token": "<jwt-token>",
+  "user": {
+    "id": "6814624d-0000-4000-8000-000000000001",
+    "email": "aarav@example.com",
+    "name": "Aarav Sharma",
+    "role": "fan"
+  }
+}
+```
+
+**Place a Prediction (`POST /api/matches/:id/predictions`)**
+
+```json
+// Request (Authorization: Bearer <jwt-token>)
+{
+  "innings": 1,
+  "overNumber": 4,
+  "bucket": "6-10"
+}
+
+// Response (201 Created)
+{
+  "prediction": {
+    "id": 42,
+    "matchId": "demo-1798391706765-7494",
+    "userId": "6814624d-0000-4000-8000-000000000001",
+    "innings": 1,
+    "overNumber": 4,
+    "bucket": "6-10",
+    "status": "pending",
+    "actualRuns": null,
+    "actualBucket": null,
+    "pointsAwarded": 0,
+    "createdAt": "2026-01-01T12:00:00.000Z",
+    "settledAt": null
+  }
+}
+```
+
+**Ask Match Q&A (`POST /api/matches/:id/qa`)**
+
+```json
+// Request (Authorization: Bearer <jwt-token>)
+{
+  "question": "What is the current score and required run rate?"
+}
+
+// Response (200 OK)
+{
+  "answer": "IND are 74/2 after 8.2 overs (1st innings, CRR 8.88). No target is set yet because this is the first innings.",
+  "source": "fallback",
+  "groundedSeq": 52
+}
+```
+
+---
+
+## Testing
+
+The test suite uses Node's built-in test runner (`node:test`) executed via `tsx`:
+
+```bash
+# Run all 18 unit/integration-style test files (119 tests)
+npm test
+
+# Run TypeScript type checking
+npm run lint
+
+# Verify Vite production frontend bundle
+npm run build
+```
+
+Test coverage in `tests/` includes:
+
+- **Match & Simulator Logic:** `scoring.test.ts`, `simulator.test.ts`, `trajectory.test.ts`, `demoRotation.test.ts`, `demoLifecycleAndRedis.test.ts`
+- **API, Auth & Realtime:** `health.test.ts`, `env.test.ts`, `auth.test.ts`, `predictions.test.ts`, `chat.test.ts`, `ws.test.ts`, `wsReplay.test.ts`, `matchClient.test.ts`
+- **AI & Q&A Pipeline:** `ai.test.ts`, `aiOptimization.test.ts`, `aiFallbackRouter.test.ts`, `qaClassifier.test.ts`, `qaRootCause.test.ts`
+
+*(Note: Test suites use in-memory fake PostgreSQL pools, `MockRedisBroker`, and stubbed Gemini clients so they run deterministically without live Supabase, Redis, or Gemini network calls.)*
+
+---
+
+## Deployment
+
+Krikbuzz Live runs as a **single Node.js Web Service** on Render paired with **Supabase PostgreSQL** and **Redis**.
+
+1. **Build & Start Commands (Render Web Service):**
+   - **Build Command:** `npm ci --include=optional && npm run build`
+   - **Start Command:** `npm start` *(executes `NODE_ENV=production node server.ts`)*
+   - Do **not** run `vite`, `vite dev`, or `npm run dev` in production. In `production`, `server.ts` serves static assets from `dist/`, forwards non-`/api` and non-`/ws` GET requests to `dist/index.html`, and binds to `0.0.0.0:${PORT}`.
+
+2. **Database Setup (Supabase PostgreSQL):**
+   - Set `DATABASE_URL` to your Supabase connection string.
+   - Leave `DATABASE_SSL=auto` (or `true` with `DATABASE_SSL_CA` / `DATABASE_SSL_CA_PATH` if enforcing custom CA verification).
+   - Migrations (`001`–`005`) run automatically at server startup and can also be run manually with `npm run db:migrate`.
+
+3. **Redis Setup (Render Key Value / Redis):**
+   - Set `REDIS_URL` (required when `NODE_ENV=production`; server startup fails fast if missing).
+   - Render internal hostnames (e.g., `red-xxxxxxxxxx`) only resolve inside Render's private network. If an internal Render hostname is reused outside Render, the server logs a single diagnostic warning and falls back to local single-instance WebSocket delivery (`GET /api/realtime/status` reports `degraded: true`).
+
+4. **Required Production Secrets:**
+   - Set a strong 32+ character `JWT_SECRET`.
+   - Optionally configure `GEMINI_API_KEY` and tune `AI_MAX_*` budget variables.
+
+---
 
 ## Project Structure
 
+```text
+.
+├── server.ts                          # Process entrypoint: Express + Vite/dist + WS + Redis + Simulator lifecycle
+├── vite.config.ts                     # Vite 8 + React + Tailwind v4 build config & asset copy plugin
+├── tsconfig.json                      # Shared TypeScript compiler settings
+├── package.json                       # Scripts and dependencies
+├── .env.example                       # Documented environment variable template
+├── index.html                         # SPA HTML shell
+├── metadata.json                      # Studio applet metadata
+├── shared/
+│   ├── constants.ts                   # Shared constants (budgets, WS limits, prediction rules, demo limits)
+│   └── contracts.ts                   # Canonical TypeScript interfaces for REST, WS, DB & AI payloads
+├── server/
+│   ├── app.ts                         # Express app factory & global middleware setup
+│   ├── config/env.ts                  # Typed environment loader & production validation
+│   ├── middleware/errorHandler.ts     # Structured JSON error & AppError mapper
+│   ├── auth/                          # JWT signing/verification, bcrypt hashing, RBAC middleware, admin CLI
+│   ├── db/
+│   │   ├── pool.ts                    # PostgreSQL pool & Supabase TLS configuration
+│   │   ├── migrate.ts                 # Idempotent SQL migration runner
+│   │   └── migrations/                # Versioned SQL migrations (001 through 005)
+│   ├── redis/
+│   │   ├── index.ts                   # Redis Pub/Sub factory & status tracking
+│   │   └── pubsub.ts                  # Channel publisher/subscriber & cross-instance deduplication
+│   ├── ws/hub.ts                      # Native WebSocket hub, replay buffer, and 30s heartbeat
+│   ├── routes/                        # REST routers (health, auth, matches, predictions, chat, ai)
+│   └── services/
+│       ├── match/                     # Match repository, retention/rotation, scoring & 6 demo fixtures
+│       ├── simulator/                 # Weighted delivery generator & 4s match simulation loop
+│       ├── predictions/               # Over prediction validation, persistence & automatic settlement
+│       ├── chat/                      # Chat persistence, profanity moderation & rate limiter
+│       └── ai/                        # Classifier, Gemini client, fallback router, budgets, cache & prompts
+├── src/
+│   ├── main.tsx & App.tsx             # React root & error boundary
+│   ├── index.css                      # Tailwind v4 theme tokens & light/dark stadium palette
+│   ├── pages/MatchCentrePage.tsx      # Main responsive match centre layout & tab orchestrator
+│   ├── hooks/                         # useAuth, useMatchStream (WS + fallback sync), useTheme
+│   ├── services/                      # Typed API client, auth token storage, scorecard & trajectory builders
+│   └── components/                    # Scoreboard header, feeds, scorecard, chart, predictions, chat, Q&A, diagnostics
+├── tests/                             # 18 automated node:test suites covering backend, WS, AI & shared logic
+├── public/assets/                     # Public static image assets
+└── docs/                              # Earlier internal design/continuity planning notes
 ```
-server.ts                  # HTTP + Express + WebSocket + Redis entry point
-server/
-  app.ts                   # Express app factory
-  config/env.ts            # Server-only environment validation (DB, JWT, REDIS_URL)
-  db/pool.ts               # PostgreSQL connection pool (lazy)
-  db/migrations/           # SQL migrations
-  redis/pubsub.ts          # Mandatory Redis Pub/Sub coordinator (pub + sub clients)
-  middleware/errorHandler.ts
-  routes/                  # Express routers (health, auth, matches, realtime status, dev reset)
-  ws/hub.ts                # Native WebSocket server at /ws with race-free PG replay
-  auth/                    # Auth & authorization boundary
-  services/
-    simulator/             # Single-timer cricket simulator
-    match/                 # Match state, scoring engine, single-demo lifecycle repository
-    predictions/           # Over predictions, settlement & leaderboard (Stage 3)
-    chat/                  # Moderated, rate-limited persistent fan chat (Stage 3)
-    ai/                    # AI commentary & Q&A boundary (Stage 4)
-shared/
-  constants.ts             # Shared non-secret constants & Redis channel prefixes
-  contracts.ts             # Shared TypeScript contracts
-src/                       # React + Vite frontend
-tests/                     # Automated unit/integration tests
-docs/                      # Authoritative project documentation
-```
 
-## Stage 2–4 Endpoints & Real-Time Stream
+---
 
-- `GET /api/health` → returns exact `{"status":"ok"}`
-- `GET /api/realtime/status` → safe, credential-free Redis Pub/Sub connection status (`degraded` / `crossInstanceReady` plus safe `lastErrorCode` / `diagnosticHint`)
-- `GET /api/matches` → returns unrelated matches plus at most **one** current demo match
-- `GET /api/matches/:id/balls?since=<seq>` → returns deliveries strictly after `seq` in ascending order
-- `POST /api/matches/:id/simulate` → admin-only manual delivery trigger
-- `GET /api/matches/:id/predictions/me` → authenticated user's predictions for the match
-- `POST /api/matches/:id/predictions` → authenticated over prediction (`0-5`, `6-10`, `11+`), locked server-side before over starts
-- `GET /api/matches/:id/leaderboard?limit=<1..100>&offset=<0..>` → match-specific persisted standings with competition tie ranking
-- `GET /api/matches/:id/chat?beforeId=<n>&limit=<1..100>` → persisted fan chat history (oldest to newest)
-- `POST /api/matches/:id/chat` → authenticated, moderated, rate-limited persistent fan chat message
-- `GET /api/matches/:id/commentary?since=<seq>` → persisted ball-by-ball commentary (ascending by `seq`) tagged with `source: "gemini" | "fallback"`
-- `POST /api/matches/:id/qa` → authenticated, rate-limited Match Q&A grounded strictly in persisted match data (zero-quota deterministic factual lookup + state-fingerprinted cache + budgeted Gemini free tier for open-ended questions)
-- `GET /api/admin/ai/usage?matchId=<id>` → admin-only app-tracked AI budget/usage/token counters (never exposes keys or prompts; not Google's official quota)
-- `POST /api/dev/demo-match/reset` → **development-only** (`404` in production); replaces previous demo match + deliveries transactionally with a fresh demo match at `seq = 0`
-- `WS /ws?matchId=<id>&since=<seq>` → live delivery, `chat:message`, `prediction:settled`, and `commentary:added` stream backed by Redis Pub/Sub and PostgreSQL race-free replay
+## Future Improvements
 
-## Local Development with Redis
+The following capabilities are **not** currently implemented in the repository and represent natural next steps:
 
-Redis is mandatory for cross-instance Pub/Sub coordination. Set `REDIS_URL` to a real Redis-compatible instance (e.g., local `redis://127.0.0.1:6379` or Render Key Value Free external URL). If `REDIS_URL` is unset in development, the server logs a clear setup error and reports `status: "missing_config"` / `degraded: true` rather than claiming cross-instance broadcasting works. In production (`NODE_ENV=production`), startup requires `REDIS_URL`.
+- **Live External Cricket Data Adapters:** Replace or supplement `DemoMatchSimulator` with real-world cricket feed ingestion while retaining the same `MatchState`, `deliveries`, and `wsHub` pipeline.
+- **Distributed Rate Limiting & Q&A Cache:** Move in-memory `ChatRateLimiter`, `QaRateLimiter`, and `MatchQaCache` into Redis so limits and cached Q&A answers are shared across multiple server instances.
+- **Admin Match Creation & Scheduling UI:** Expose UI controls for `admin` users to create custom matches, trigger `POST /api/matches/:id/simulate`, and view `/api/admin/ai/usage` metrics inside the app.
+- **Account Management Flows:** Add email verification, password reset, and user profile management beyond basic signup/login.
+- **End-to-End Integration Tests Against Real Infrastructure:** Complement the existing unit/mocked test suite with automated tests running against live PostgreSQL, Redis, and headless browser WebSocket sessions.
 
-## Manual Browser Verification (Stage 2)
+---
 
-1. Open the app preview while the dev server is running and confirm exactly **one** current demo match is shown.
-2. In **Development Diagnostics** (hidden in production), check `WS State`, `Redis`, `Multi-Inst`, and `Last Seq`.
-3. Click **Disconnect WebSocket**, wait ~10 seconds for 2–3 deliveries, then click **Reconnect & Recover** and confirm zero duplicates.
-4. Click **Start New Demo Match** → **Confirm** to verify the old demo match is replaced, the UI switches to the new match ID starting at `seq = 0`, and the scoreboard/feed reset cleanly.
-
-## Deployment (Render Free Web Service)
-
-1. Create a free Render Web Service connected to this repository.
-2. Build command: `npm install && npm run build`
-3. Start command: `npm start`
-4. Configure environment variables (`NODE_ENV=production`, `DATABASE_URL`, optional `GEMINI_API_KEY`, `APP_URL`) in the Render dashboard.
-5. Configure Health Check Path as `/api/health`.
-6. Do not configure paid instances, Redis add-ons, or separate frontend/backend services.
+For deep technical architecture, database ER diagrams, real-time sequence flows, and AI routing internals, see [ARCHITECTURE.md](./ARCHITECTURE.md).

@@ -126,12 +126,15 @@ async function startServer(): Promise<void> {
     },
     onStatusChange: (status) => {
       const hint = status.diagnosticHint ? ` (${status.diagnosticHint})` : '';
-      const line = `[redis] status=${status.status} pub=${status.publisherConnected} sub=${status.subscriberConnected} crossInstanceReady=${status.crossInstanceReady}${hint}`;
       if (status.status === 'error' && status.diagnosticHint?.includes('internal-only Render')) {
-        console.warn(line);
-      } else {
-        console.log(line);
+        console.log(
+          `[redis] local-ws-fallback=true pub=${status.publisherConnected} sub=${status.subscriberConnected} crossInstanceReady=${status.crossInstanceReady}${hint}`,
+        );
+        return;
       }
+      console.log(
+        `[redis] status=${status.status} pub=${status.publisherConnected} sub=${status.subscriberConnected} crossInstanceReady=${status.crossInstanceReady}${hint}`,
+      );
     },
   });
 
