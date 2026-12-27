@@ -31,8 +31,10 @@ import {
 import {
   getMatchById,
   getMatchDeliveries,
+  pruneCompletedDemoMatches,
   replaceDemoMatch,
   resolveActiveMatch,
+  rotateCompletedDemoMatch,
 } from './server/services/match/index.ts';
 import { settleCompletedOver, voidIncompleteOvers } from './server/services/predictions/index.ts';
 import { DemoMatchSimulator } from './server/services/simulator/index.ts';
@@ -41,6 +43,7 @@ import type { WsHub } from './server/ws/hub.ts';
 import { MAX_BALLS_PAGE_LIMIT } from './shared/constants.ts';
 import type {
   ChatMessage,
+  MatchSnapshot,
   StartNewDemoMatchResponse,
   WsCommentaryAddedPayload,
   WsPredictionSettledPayload,
@@ -51,6 +54,7 @@ const __dirname = path.dirname(__filename);
 
 let activeSimulator: DemoMatchSimulator | null = null;
 let resetInFlight: Promise<StartNewDemoMatchResponse> | null = null;
+let rotationInFlight: Promise<void> | null = null;
 
 async function startServer(): Promise<void> {
   const env = loadServerEnv();
@@ -105,6 +109,10 @@ async function startServer(): Promise<void> {
       onDemoReset: (event) => {
         wsHub?.setDefaultMatchId(event.payload.match.id);
         wsHub?.broadcastDemoReset(event.payload);
+      },
+      onDemoRotated: (event) => {
+        wsHub?.setDefaultMatchId(event.payload.match.id);
+        wsHub?.broadcastDemoRotated(event.payload);
       },
       onChatMessage: (event) => {
         wsHub?.deliverChatMessageToLocalRoom(event.message);
@@ -314,6 +322,67 @@ async function startServer(): Promise<void> {
     }
   };
 
+  const rotateAfterCompletion = (completedMatch: MatchSnapshot): Promise<void> => {
+    if (!pool || rotationInFlight || resetInFlight) {
+      return rotationInFlight ?? Promise.resolve();
+    }
+
+    rotationInFlight = (async () => {
+      try {
+        const previousSimulator = activeSimulator;
+        if (previousSimulator && previousSimulator.getStatus().matchId === completedMatch.id) {
+          activeSimulator = null;
+          await previousSimulator.stop();
+        }
+
+        const rotated = await rotateCompletedDemoMatch(pool, env.demoMatchId, completedMatch.id);
+        if (resetInFlight) {
+          return;
+        }
+
+        const nextMatch = rotated.match;
+        wsHub?.setDefaultMatchId(nextMatch.id);
+
+        if (!activeSimulator || activeSimulator.getStatus().matchId !== nextMatch.id) {
+          const oldSim = activeSimulator;
+          activeSimulator = null;
+          if (oldSim) {
+            await oldSim.stop();
+          }
+          const nextSimulator = createSimulatorForMatch(nextMatch.id);
+          activeSimulator = nextSimulator;
+          const snapshot = await nextSimulator.restore();
+          if (snapshot.status !== 'completed') {
+            nextSimulator.start();
+          }
+
+          if (rotated.created) {
+            const rotatedPayload = {
+              completedMatch: rotated.completedMatch ?? completedMatch,
+              match: snapshot,
+            };
+            const pubResult = await redisBus.publishDemoRotated(rotatedPayload);
+            if (!pubResult.published) {
+              wsHub?.broadcastDemoRotated(rotatedPayload);
+            }
+            console.log(
+              `[demo] Auto-rotated completed match "${completedMatch.id}" -> fresh match "${snapshot.id}" (${snapshot.title}) at seq=${snapshot.seq}`,
+            );
+          }
+        }
+      } catch (err) {
+        const safe = sanitizeDbError(err);
+        console.error(
+          `[demo] Automatic match rotation failed after "${completedMatch.id}" (${safe.code}: ${safe.category})`,
+        );
+      }
+    })();
+
+    return rotationInFlight.finally(() => {
+      rotationInFlight = null;
+    });
+  };
+
   const createSimulatorForMatch = (matchId: string): DemoMatchSimulator => {
     if (!pool) {
       throw new Error('Database is not configured.');
@@ -325,6 +394,9 @@ async function startServer(): Promise<void> {
         publishCommittedBall(match, ball);
         void settlePredictionsAfterDelivery(match, ball);
         void generateAndPublishCommentary(match, ball);
+        if (match.status === 'completed') {
+          void rotateAfterCompletion(match);
+        }
       },
     });
   };
@@ -364,7 +436,7 @@ async function startServer(): Promise<void> {
       }
 
       console.log(
-        `[demo] Replaced ${replaced.deletedMatchIds.length} demo match(es) (${replaced.deletedDeliveriesCount} deliveries) -> fresh match "${snapshot.id}" at seq=${snapshot.seq}`,
+        `[demo] Replaced ${replaced.deletedMatchIds.length} demo match(es) (${replaced.deletedCounts.deliveries} deliveries, ${replaced.deletedCounts.deliveryCommentary} commentary, ${replaced.deletedCounts.predictions} predictions, ${replaced.deletedCounts.chatMessages} chat, ${replaced.deletedCounts.aiRequestLogUnlinked} AI log links cleared) -> fresh match "${snapshot.id}" at seq=${snapshot.seq}`,
       );
 
       return {
@@ -496,7 +568,30 @@ async function startServer(): Promise<void> {
         }
 
         try {
-          const activeMatch = await resolveActiveMatch(pool, env.demoMatchId);
+          let activeMatch = await resolveActiveMatch(pool, env.demoMatchId);
+          if (activeMatch.status === 'completed') {
+            const rotated = await rotateCompletedDemoMatch(pool, env.demoMatchId, activeMatch.id);
+            activeMatch = rotated.match;
+            if (rotated.created) {
+              console.log(
+                `[demo] Startup rotated completed match "${rotated.completedMatch?.id ?? 'unknown'}" -> fresh match "${activeMatch.id}" (${activeMatch.title})`,
+              );
+            }
+          } else {
+            try {
+              const retention = await pruneCompletedDemoMatches(pool, env.demoMatchId);
+              if (retention.prunedMatchIds.length > 0) {
+                console.log(
+                  `[demo] Startup retention pruned ${retention.prunedMatchIds.length} older completed demo match(es) (${retention.deletedCounts.deliveries} deliveries); retained completed=${retention.retainedCompletedMatchIds.length}`,
+                );
+              }
+            } catch (pruneErr: unknown) {
+              const safe = sanitizeDbError(pruneErr);
+              console.error(
+                `[demo] Startup retention check failed (${safe.code}: ${safe.category}); will retry on next rotation.`,
+              );
+            }
+          }
           wsHub?.setDefaultMatchId(activeMatch.id);
           activeSimulator = createSimulatorForMatch(activeMatch.id);
           const snapshot = await activeSimulator.restore();

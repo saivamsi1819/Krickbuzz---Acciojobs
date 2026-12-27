@@ -18,6 +18,7 @@ import type { ServerEnv } from '../config/env.ts';
 import { AppError } from '../middleware/errorHandler.ts';
 import {
   getMatchDeliveries,
+  inspectDemoMatchesAudit,
   listVisibleMatches,
   recordDeliveryTransaction,
 } from '../services/match/index.ts';
@@ -121,9 +122,18 @@ export function createMatchesRouter(deps: MatchesRouterDeps): Router {
     },
   );
 
-  // Strictly development-only control to replace the current demo match.
+  // Strictly development-only controls to inspect and replace demo matches.
   // Never mounted in production; cannot touch non-demo matches or users.
   if (deps.env.nodeEnv !== 'production' && deps.startNewDemoMatch) {
+    router.get('/dev/demo-match/audit', async (_req, res, next) => {
+      try {
+        const audit = await inspectDemoMatchesAudit(deps.getDbPool(), deps.env.demoMatchId);
+        res.status(200).json(audit);
+      } catch (err) {
+        next(err);
+      }
+    });
+
     router.post('/dev/demo-match/reset', async (_req, res, next) => {
       try {
         const result = await deps.startNewDemoMatch!();

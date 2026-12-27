@@ -115,7 +115,7 @@ export function answerQuestionDeterministically(
 
   // Runs required to win
   if (
-    /\b(runs? required|required runs?|runs? needed|need to win|needed to win|to win|what(?:'s| is) the target|target score|chase target|runs? left to chase|left to chase)\b|^target\??$/.test(
+    /\b(runs? required|required runs?(?!\s+rate)|runs? needed|need to win|needed to win|to win|what(?:'s| is) the target|target score|chase target|runs? left to chase|left to chase)\b|^target\??$/.test(
       q,
     )
   ) {
@@ -132,13 +132,82 @@ export function answerQuestionDeterministically(
     return `The target is not set yet because ${match.battingTeam} are still batting in innings 1 (${match.runs}/${match.wickets} in ${match.oversDisplay} overs).`;
   }
 
-  // Overs remaining
-  if (/\b(overs? (left|remaining)|balls? (left|remaining)|how many overs)\b/.test(q)) {
+  // Completed overs vs overs remaining
+  if (/\b(overs? (?:completed|done|bowled|played)|how many overs (?:have been |are |were )?(?:completed|bowled|played|done))\b/.test(q)) {
+    return `${match.oversDisplay} of ${match.formatOvers} overs have been completed in innings ${match.currentInnings} (${match.legalBalls} legal ball(s)).`;
+  }
+  if (/\b(overs? (?:left|remaining)|balls? (?:left|remaining)|how many overs)\b/.test(q)) {
     if (match.status === 'completed') {
       return `No overs remain; the match is completed (${match.oversDisplay}/${match.formatOvers} overs in innings ${match.currentInnings}).`;
     }
     const remainingBalls = Math.max(0, match.formatOvers * 6 - match.legalBalls);
     return `${formatBallsAsOvers(remainingBalls)} overs (${remainingBalls} legal ball(s)) remain in innings ${match.currentInnings} of ${match.formatOvers}.`;
+  }
+
+  // Required run rate / current run rate
+  if (/\b(required run rate|required rr|\brrr\b)\b/.test(q)) {
+    if (match.status === 'completed') {
+      return `The match is completed (final result: ${match.resultSummary ?? `${match.battingTeam} ${match.runs}/${match.wickets}`}), so there is no required run rate.`;
+    }
+    if (match.currentInnings === 2 && match.targetRuns !== null) {
+      const remainingRuns = Math.max(0, match.targetRuns - match.runs);
+      const remainingBalls = Math.max(0, match.formatOvers * 6 - match.legalBalls);
+      if (remainingBalls === 0) {
+        return `${match.battingTeam} have no legal balls remaining (${remainingRuns} run(s) short of ${match.targetRuns}).`;
+      }
+      const rrr = ((remainingRuns * 6) / remainingBalls).toFixed(2);
+      return `The required run rate for ${match.battingTeam} is ${rrr} (${remainingRuns} run(s) needed from ${remainingBalls} legal ball(s)).`;
+    }
+    return `Required run rate is not applicable yet because ${match.battingTeam} are still batting in innings 1 (current run rate: ${match.runRate.toFixed(2)}).`;
+  }
+  if (/\b(current run rate|current rr|\bcrr\b|run rate right now)\b/.test(q)) {
+    return `${match.battingTeam}'s current run rate is ${match.runRate.toFixed(2)} (${match.runs}/${match.wickets} in ${match.oversDisplay} overs).`;
+  }
+
+  // Top scorer / most runs
+  if (/\b(who scored (?:the )?most|top scorer|leading scorer|highest scorer|most runs)\b/.test(q)) {
+    const topBatter = context.batters[0];
+    if (!topBatter) {
+      return 'No batting scores have been recorded in this match yet.';
+    }
+    const sr =
+      topBatter.balls > 0 ? ((topBatter.runs * 100) / topBatter.balls).toFixed(1) : '0.0';
+    const statusText = topBatter.isOut ? 'out' : 'not out';
+    return `${topBatter.name} is the top scorer in this match with ${topBatter.runs} run(s) off ${topBatter.balls} ball(s) (${topBatter.fours}x4, ${topBatter.sixes}x6, SR ${sr}, ${statusText}).`;
+  }
+
+  // Total wickets fallen
+  if (/\b(how many wickets|wickets? (?:have )?fallen|wickets? lost|total wickets)\b/.test(q)) {
+    const wicketsLeft = Math.max(0, 10 - match.wickets);
+    return `${match.wickets} wicket(s) have fallen in innings ${match.currentInnings} for ${match.battingTeam} (${wicketsLeft} wicket(s) in hand).`;
+  }
+
+  // Last over summary
+  if (/\b(last over|previous over|recent over|what happened in the last over)\b/.test(q)) {
+    const inningsDeliveries = context.recentDeliveries.filter(
+      (d) => d.innings === match.currentInnings,
+    );
+    const sourceDeliveries =
+      inningsDeliveries.length > 0 ? inningsDeliveries : context.recentDeliveries;
+    if (sourceDeliveries.length === 0) {
+      return 'No deliveries have been bowled in this match yet.';
+    }
+    const latestOverNumber = sourceDeliveries[sourceDeliveries.length - 1].overNumber;
+    const overBalls = sourceDeliveries.filter((d) => d.overNumber === latestOverNumber);
+    const overRuns = overBalls.reduce((sum, d) => sum + d.totalRuns, 0);
+    const overWickets = overBalls.filter((d) => d.isWicket).length;
+    const bowlerName = overBalls[0]?.bowlerName ?? match.bowlerName;
+    const outcomes = overBalls
+      .map((d) => {
+        if (d.isWicket) return 'W';
+        if (d.extraType === 'wide') return `${d.totalRuns}Wd`;
+        if (d.extraType === 'no_ball') return `${d.totalRuns}Nb`;
+        if (d.extraType === 'bye') return `${d.totalRuns}B`;
+        if (d.extraType === 'leg_bye') return `${d.totalRuns}Lb`;
+        return String(d.totalRuns);
+      })
+      .join(', ');
+    return `Over ${latestOverNumber + 1} (bowled by ${bowlerName}): ${overRuns} run(s) and ${overWickets} wicket(s) — balls: ${outcomes}.`;
   }
 
   // Most recent wicket
@@ -224,4 +293,20 @@ export function buildUnavailableAiFallbackAnswer(
     `${match.oversDisplay} overs (status: ${match.status}, seq #${match.seq}). ` +
     `Try asking about the score, current batters, overs remaining, runs required, or most recent wicket.`
   );
+}
+
+/**
+ * Produces an honest non-AI message when Gemini cannot answer a general cricket
+ * rules/knowledge question (never falsely claiming it cannot be found in match data).
+ */
+export function buildUnavailableGeneralCricketFallbackAnswer(
+  reason: 'unavailable' | 'budget_exhausted' | 'budget_unavailable' | 'quota_error' = 'unavailable',
+): string {
+  if (reason === 'budget_exhausted') {
+    return 'AI capacity for general cricket questions is currently full for today. You can still ask live factual questions about the match score, batters, bowler, wickets, or overs.';
+  }
+  if (reason === 'quota_error') {
+    return 'The AI assistant is temporarily rate-limited, so I cannot explain that cricket rule right now. Please try again in a moment.';
+  }
+  return 'I could not reach the AI assistant right now to answer that general cricket question. Please try again shortly, or ask about the live match score and stats.';
 }

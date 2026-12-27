@@ -20,6 +20,7 @@ import type {
   WsBallEvent,
   WsCommentaryAddedPayload,
   WsDemoResetPayload,
+  WsDemoRotatedPayload,
   WsEnvelope,
   WsPredictionSettledPayload,
   WsServerEvent,
@@ -72,6 +73,7 @@ export interface WsHub {
   deliverPredictionSettledToLocalRoom: (payload: WsPredictionSettledPayload) => void;
   deliverCommentaryToLocalRoom: (payload: WsCommentaryAddedPayload) => void;
   broadcastDemoReset: (payload: WsDemoResetPayload) => void;
+  broadcastDemoRotated: (payload: WsDemoRotatedPayload) => void;
   getClientCount: (matchId?: string) => number;
   setDefaultMatchId: (matchId: string) => void;
   close: () => Promise<void>;
@@ -570,6 +572,16 @@ export function attachWebSocketHub(
     deliverCommentaryToLocalRoom,
     broadcastDemoReset(payload: WsDemoResetPayload): void {
       const event = makeEnvelope('demo:reset', payload);
+      const serialized = JSON.stringify(event);
+      for (const client of wss.clients) {
+        const socket = client as TrackedWebSocket;
+        if (socket.readyState === WebSocket.OPEN && socket.bufferedAmount <= MAX_WS_BUFFERED_BYTES) {
+          socket.send(serialized);
+        }
+      }
+    },
+    broadcastDemoRotated(payload: WsDemoRotatedPayload): void {
+      const event = makeEnvelope('demo:rotated', payload);
       const serialized = JSON.stringify(event);
       for (const client of wss.clients) {
         const socket = client as TrackedWebSocket;

@@ -6,6 +6,9 @@
 /** Authoritative match identifier prefix for the continuous demo match. */
 export const DEMO_MATCH_ID = 'demo' as const;
 
+/** Maximum number of completed demo matches permanently retained alongside the active demo match. */
+export const MAX_RETAINED_COMPLETED_DEMO_MATCHES = 2 as const;
+
 /** Target simulator cadence in milliseconds. */
 export const DELIVERY_INTERVAL_MS = 3000;
 
@@ -47,10 +50,13 @@ export const CHAT_RATE_LIMIT_WINDOW_MS = 10_000;
 export const CHAT_RATE_LIMIT_MIN_INTERVAL_MS = 1_000;
 
 /** Stage 4 AI defaults, model routing, and free-tier quota budgets (server-only). */
-export const DEFAULT_GEMINI_MODEL = 'gemini-helium' as const;
+export const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite' as const;
 export const DEFAULT_GEMINI_COMMENTARY_MODEL = 'gemini-3.5-flash-lite' as const;
 export const DEFAULT_GEMINI_QA_MODEL = 'gemini-3.5-flash-lite' as const;
-export const DEFAULT_GEMINI_QA_FALLBACK_MODELS: readonly string[] = ['gemini-helium'];
+export const DEFAULT_GEMINI_QA_FALLBACK_MODELS: readonly string[] = [
+  'gemini-3.1-flash-lite',
+  'gemini-flash-lite-latest',
+];
 export const AI_REQUEST_TIMEOUT_MS = 8_000;
 export const AI_COMMENTARY_MAX_LENGTH = 500;
 export const AI_COMMENTARY_MAX_OUTPUT_TOKENS = 96;
@@ -61,9 +67,9 @@ export const AI_QA_RATE_LIMIT_WINDOW_MS = 30_000;
 export const AI_QA_CACHE_TTL_MS = 5 * 60_000;
 export const AI_DEFAULT_MAX_COMMENTARY_PER_MATCH = 30;
 export const AI_DEFAULT_MAX_QA_PER_MATCH = 15;
-export const AI_DEFAULT_MAX_DAILY_REQUESTS = 150;
+export const AI_DEFAULT_MAX_DAILY_REQUESTS = 400;
 export const AI_DEFAULT_MAX_DAILY_COMMENTARY_REQUESTS = 100;
-export const AI_DEFAULT_MAX_DAILY_QA_REQUESTS = 50;
+export const AI_DEFAULT_MAX_DAILY_QA_REQUESTS = 200;
 export const AI_DEFAULT_MIN_INTERVAL_MS = 10_000;
 export const AI_DEFAULT_OVER_SUMMARIES_ENABLED = false;
 export const AI_DEFAULT_MAX_FALLBACK_ATTEMPTS = 2;
@@ -96,3 +102,6 @@ export const REDIS_COMMENTARY_CHANNEL_PATTERN = 'krikbuzz:match:commentary:*' as
 
 /** Redis Pub/Sub channel notifying instances when a new demo match replaces the previous one. */
 export const REDIS_DEMO_RESET_CHANNEL = 'krikbuzz:demo:reset' as const;
+
+/** Redis Pub/Sub channel notifying instances when a completed demo match rotates to the next live match. */
+export const REDIS_DEMO_ROTATED_CHANNEL = 'krikbuzz:demo:rotated' as const;

@@ -194,6 +194,47 @@ export function useMatchStream(): UseMatchStreamResult {
     setSelectedMatchId(nextMatch.id);
   }, []);
 
+  const applyDemoRotated = useCallback((completedMatch: MatchSnapshot, nextMatch: MatchSnapshot) => {
+    setMatches((prev) => {
+      let sawCompleted = false;
+      const updated = prev
+        .filter((item) => item.id !== nextMatch.id)
+        .map((item) => {
+          if (item.id === completedMatch.id) {
+            sawCompleted = true;
+            return completedMatch;
+          }
+          return item;
+        });
+      if (!sawCompleted) {
+        updated.push(completedMatch);
+      }
+      updated.push(nextMatch);
+      return updated;
+    });
+
+    // Only auto-switch viewers who were watching the just-completed match (or none),
+    // leaving users browsing historical completed matches undisturbed.
+    const currentId = selectedMatchIdRef.current;
+    if (!currentId || currentId === completedMatch.id) {
+      ballsRef.current = [];
+      lastSeqRef.current = 0;
+      setBalls([]);
+      setLastSeq(0);
+      setReceivedInConnection(0);
+      setReplayCompleted(false);
+      setLastReplayInfo(null);
+      setGapDetectedCount(0);
+      setError(null);
+      setLiveChatMessages([]);
+      setLiveCommentaryBySeq({});
+      setSettlementVersion((v) => v + 1);
+      setMatch(nextMatch);
+      setIsLiveMode(nextMatch.status !== 'completed');
+      setSelectedMatchId(nextMatch.id);
+    }
+  }, []);
+
   const connectWebSocket = useCallback(
     (matchId: string, sinceSeq: number, isRecovery: boolean) => {
       closeSocket();
@@ -288,6 +329,11 @@ export function useMatchStream(): UseMatchStreamResult {
           return;
         }
 
+        if (parsed.type === 'demo:rotated') {
+          applyDemoRotated(parsed.payload.completedMatch, parsed.payload.match);
+          return;
+        }
+
         if (parsed.type === 'chat:message') {
           const incoming = parsed.payload;
           if (incoming.matchId !== selectedMatchIdRef.current) {
@@ -357,7 +403,7 @@ export function useMatchStream(): UseMatchStreamResult {
         // onclose handles reconnect transition cleanly
       };
     },
-    [applyDemoReset, closeSocket, updateMatchInList],
+    [applyDemoReset, applyDemoRotated, closeSocket, updateMatchInList],
   );
 
   useEffect(() => {

@@ -242,7 +242,7 @@ export async function getMatchQaContext(
     (a, b) => b.wickets - a.wickets || a.runsConceded - b.runsConceded,
   );
 
-  const recentDeliveries = result.rows.slice(-12).map((row) => ({
+  const recentDeliveries = result.rows.slice(-18).map((row) => ({
     seq: Number(row.seq),
     innings: (row.innings === 2 ? 2 : 1) as 1 | 2,
     overNumber: row.over_number,

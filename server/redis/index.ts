@@ -11,6 +11,7 @@ export type {
   RedisClientLike,
   RedisCommentaryAddedMessage,
   RedisDemoResetMessage,
+  RedisDemoRotatedMessage,
   RedisPredictionSettledMessage,
   RedisPubSubBus,
   RedisPubSubHandlers,

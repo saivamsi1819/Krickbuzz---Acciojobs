@@ -5,6 +5,7 @@
 
 import crypto from 'node:crypto';
 import type pg from 'pg';
+import { MAX_RETAINED_COMPLETED_DEMO_MATCHES } from '../../../shared/constants.ts';
 import type {
   DeliveryRecord,
   ExtraType,
@@ -18,9 +19,11 @@ import {
   createInitialMatchState,
   DEFAULT_AWAY_LINEUP,
   DEFAULT_HOME_LINEUP,
+  DEMO_FIXTURES,
+  pickNextDemoFixture,
   toMatchSnapshot,
 } from './scoring.ts';
-import type { DeliveryInput, MatchDomainState, MatchStateJson } from './scoring.ts';
+import type { DeliveryInput, DemoFixture, MatchDomainState, MatchStateJson } from './scoring.ts';
 
 interface MatchRow {
   id: string;
@@ -154,16 +157,192 @@ export function generateDemoMatchId(baseMatchId: string): string {
   return `${baseMatchId}-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
 }
 
+export interface DemoMatchDependentCounts {
+  readonly deliveries: number;
+  readonly deliveryCommentary: number;
+  readonly predictions: number;
+  readonly chatMessages: number;
+  readonly aiRequestLogUnlinked: number;
+}
+
+export interface DemoCleanupAudit {
+  readonly baseMatchId: string;
+  readonly totalMatchesInDb: number;
+  readonly nonDemoMatchCount: number;
+  readonly demoMatchCount: number;
+  readonly activeDemoMatchCount: number;
+  readonly completedDemoMatchCount: number;
+  readonly demoMatchIds: readonly string[];
+  readonly activeDemoMatchIds: readonly string[];
+  readonly completedDemoMatchIds: readonly string[];
+  readonly dependentCounts: DemoMatchDependentCounts;
+}
+
+export interface DemoRetentionResult {
+  readonly prunedMatchIds: readonly string[];
+  readonly retainedCompletedMatchIds: readonly string[];
+  readonly deletedCounts: DemoMatchDependentCounts;
+}
+
+function emptyDependentCounts(): DemoMatchDependentCounts {
+  return {
+    deliveries: 0,
+    deliveryCommentary: 0,
+    predictions: 0,
+    chatMessages: 0,
+    aiRequestLogUnlinked: 0,
+  };
+}
+
+function buildDemoRotationLockKey(baseMatchId: string): string {
+  return `krikbuzz:demo_rotation:${baseMatchId}`;
+}
+
+async function countDependentRowsForMatches(
+  queryable: Pick<pg.Pool, 'query'> | Pick<pg.PoolClient, 'query'>,
+  matchIds: readonly string[],
+): Promise<DemoMatchDependentCounts> {
+  if (matchIds.length === 0) {
+    return emptyDependentCounts();
+  }
+
+  const [ballsRes, commentaryRes, predictionsRes, chatRes, aiLogRes] = await Promise.all([
+    queryable.query<{ cnt: string | number }>(
+      'SELECT COUNT(*)::int AS cnt FROM deliveries WHERE match_id = ANY($1::text[])',
+      [matchIds],
+    ),
+    queryable.query<{ cnt: string | number }>(
+      'SELECT COUNT(*)::int AS cnt FROM delivery_commentary WHERE match_id = ANY($1::text[])',
+      [matchIds],
+    ),
+    queryable.query<{ cnt: string | number }>(
+      'SELECT COUNT(*)::int AS cnt FROM predictions WHERE match_id = ANY($1::text[])',
+      [matchIds],
+    ),
+    queryable.query<{ cnt: string | number }>(
+      'SELECT COUNT(*)::int AS cnt FROM chat_messages WHERE match_id = ANY($1::text[])',
+      [matchIds],
+    ),
+    queryable.query<{ cnt: string | number }>(
+      'SELECT COUNT(*)::int AS cnt FROM ai_request_log WHERE match_id = ANY($1::text[])',
+      [matchIds],
+    ),
+  ]);
+
+  return {
+    deliveries: Number(ballsRes.rows[0]?.cnt ?? 0),
+    deliveryCommentary: Number(commentaryRes.rows[0]?.cnt ?? 0),
+    predictions: Number(predictionsRes.rows[0]?.cnt ?? 0),
+    chatMessages: Number(chatRes.rows[0]?.cnt ?? 0),
+    aiRequestLogUnlinked: Number(aiLogRes.rows[0]?.cnt ?? 0),
+  };
+}
+
+/**
+ * Deletes demo matches and every dependent match-owned row in strict FK order.
+ * Shared daily AI quota records in `ai_request_log` are safely unlinked (`match_id = NULL`,
+ * matching `ON DELETE SET NULL`) rather than deleted so daily API budgets stay accurate.
+ * Never touches non-demo matches, users, or unrelated records.
+ */
+async function deleteMatchesAndDependents(
+  client: Pick<pg.PoolClient, 'query'>,
+  matchIds: readonly string[],
+): Promise<DemoMatchDependentCounts> {
+  if (matchIds.length === 0) {
+    return emptyDependentCounts();
+  }
+
+  const delCommentary = await client.query(
+    'DELETE FROM delivery_commentary WHERE match_id = ANY($1::text[])',
+    [matchIds],
+  );
+  const delPredictions = await client.query(
+    'DELETE FROM predictions WHERE match_id = ANY($1::text[])',
+    [matchIds],
+  );
+  const delChat = await client.query(
+    'DELETE FROM chat_messages WHERE match_id = ANY($1::text[])',
+    [matchIds],
+  );
+  const delBalls = await client.query(
+    'DELETE FROM deliveries WHERE match_id = ANY($1::text[])',
+    [matchIds],
+  );
+  const unlinkAiLog = await client.query(
+    'UPDATE ai_request_log SET match_id = NULL WHERE match_id = ANY($1::text[])',
+    [matchIds],
+  );
+  await client.query('DELETE FROM matches WHERE id = ANY($1::text[])', [matchIds]);
+
+  return {
+    deliveries: delBalls.rowCount ?? 0,
+    deliveryCommentary: delCommentary.rowCount ?? 0,
+    predictions: delPredictions.rowCount ?? 0,
+    chatMessages: delChat.rowCount ?? 0,
+    aiRequestLogUnlinked: unlinkAiLog.rowCount ?? 0,
+  };
+}
+
+function sortCompletedNewestFirst(matches: readonly MatchSnapshot[]): MatchSnapshot[] {
+  return [...matches].sort((a, b) => {
+    const updatedCmp = b.updatedAt.localeCompare(a.updatedAt);
+    if (updatedCmp !== 0) return updatedCmp;
+    const createdCmp = b.createdAt.localeCompare(a.createdAt);
+    if (createdCmp !== 0) return createdCmp;
+    return b.id.localeCompare(a.id);
+  });
+}
+
+/**
+ * Inspects the current database for demo matches and every dependent table count
+ * without modifying any records. Used to audit cleanup scope before deletion.
+ */
+export async function inspectDemoMatchesAudit(
+  pool: pg.Pool,
+  baseMatchId: string,
+): Promise<DemoCleanupAudit> {
+  const res = await pool.query<{
+    id: string;
+    status: MatchStatus;
+    created_at: Date | string;
+    updated_at: Date | string;
+  }>('SELECT id, status, created_at, updated_at FROM matches ORDER BY created_at ASC, id ASC');
+
+  const demoRows = res.rows.filter((r) => isDemoMatchId(r.id, baseMatchId));
+  const activeRows = demoRows.filter((r) => r.status !== 'completed');
+  const completedRows = demoRows.filter((r) => r.status === 'completed');
+  const demoIds = demoRows.map((r) => r.id);
+  const dependentCounts = await countDependentRowsForMatches(pool, demoIds);
+
+  return {
+    baseMatchId,
+    totalMatchesInDb: res.rows.length,
+    nonDemoMatchCount: res.rows.length - demoRows.length,
+    demoMatchCount: demoRows.length,
+    activeDemoMatchCount: activeRows.length,
+    completedDemoMatchCount: completedRows.length,
+    demoMatchIds: demoIds,
+    activeDemoMatchIds: activeRows.map((r) => r.id),
+    completedDemoMatchIds: completedRows.map((r) => r.id),
+    dependentCounts,
+  };
+}
+
 async function insertFreshDemoMatch(
   queryable: Pick<pg.Pool, 'query'> | Pick<pg.PoolClient, 'query'>,
   matchId: string,
+  fixture: DemoFixture = DEMO_FIXTURES[0],
 ): Promise<MatchSnapshot> {
   const initial = createInitialMatchState(
     matchId,
-    'Royal Strikers vs Coastal Titans',
-    'Royal Strikers',
-    'Coastal Titans',
+    fixture.title,
+    fixture.teamHome,
+    fixture.teamAway,
     20,
+    {
+      homeLineup: fixture.homeLineup,
+      awayLineup: fixture.awayLineup,
+    },
   );
 
   const inserted = await queryable.query<MatchRow>(
@@ -255,35 +434,75 @@ export async function resolveActiveMatch(
   return insertFreshDemoMatch(pool, freshId);
 }
 
+export interface RotateDemoMatchResult {
+  readonly created: boolean;
+  readonly match: MatchSnapshot;
+  readonly completedMatch: MatchSnapshot | null;
+  readonly prunedMatchIds?: readonly string[];
+  readonly retentionDeletedCounts?: DemoMatchDependentCounts;
+}
+
+const MAX_VISIBLE_COMPLETED_DEMO_MATCHES = MAX_RETAINED_COMPLETED_DEMO_MATCHES;
+
 /**
- * Transactionally deletes all demo matches and their associated deliveries.
- * Leaves unrelated matches, users, and other database records untouched.
+ * Transactionally enforces the permanent demo match retention policy under the shared
+ * demo rotation advisory lock:
+ * - Requires at least one active (non-completed) demo match before pruning so cleanup can
+ *   never leave the system without an active match.
+ * - Never deletes any active demo match or any non-demo match.
+ * - Retains at most `retainCompletedCount` (default 2) most recently completed demo matches.
+ * - Deletes all older completed demo matches and their dependent rows in FK order.
  */
-export async function deleteDemoMatchesAndDeliveries(
+export async function pruneCompletedDemoMatches(
   pool: pg.Pool,
   baseMatchId: string,
-): Promise<{ deletedMatchIds: string[]; deletedDeliveriesCount: number }> {
+  retainCompletedCount: number = MAX_RETAINED_COMPLETED_DEMO_MATCHES,
+): Promise<DemoRetentionResult> {
+  const safeRetainCount = Math.max(0, Math.trunc(retainCompletedCount));
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    const allRes = await client.query<{ id: string }>('SELECT id FROM matches FOR UPDATE');
-    const demoIds = allRes.rows.map((r) => r.id).filter((id) => isDemoMatchId(id, baseMatchId));
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [
+      buildDemoRotationLockKey(baseMatchId),
+    ]);
 
-    let deletedDeliveriesCount = 0;
-    if (demoIds.length > 0) {
-      const delBalls = await client.query(
-        'DELETE FROM deliveries WHERE match_id = ANY($1::text[])',
-        [demoIds],
-      );
-      deletedDeliveriesCount = delBalls.rowCount ?? 0;
+    const allRes = await client.query<MatchRow>(
+      `SELECT
+        id, title, status, team_home, team_away, format_overs,
+        current_innings, batting_team, bowling_team, runs, wickets,
+        legal_balls, target_runs, last_seq, result_summary, state_json,
+        created_at, updated_at
+       FROM matches
+       ORDER BY created_at ASC, id ASC`,
+    );
+    const demoMatches = allRes.rows
+      .map(rowToMatchSnapshot)
+      .filter((m) => isDemoMatchId(m.id, baseMatchId));
 
-      await client.query('DELETE FROM matches WHERE id = ANY($1::text[])', [demoIds]);
+    const activeDemoMatches = demoMatches.filter((m) => m.status !== 'completed');
+    const completedNewestFirst = sortCompletedNewestFirst(
+      demoMatches.filter((m) => m.status === 'completed'),
+    );
+    const retainedCompleted = completedNewestFirst.slice(0, safeRetainCount);
+
+    // Safety invariant: never prune completed matches if no active demo match exists.
+    if (activeDemoMatches.length === 0 || completedNewestFirst.length <= safeRetainCount) {
+      await client.query('COMMIT');
+      return {
+        prunedMatchIds: [],
+        retainedCompletedMatchIds: retainedCompleted.map((m) => m.id),
+        deletedCounts: emptyDependentCounts(),
+      };
     }
+
+    const pruneIds = completedNewestFirst.slice(safeRetainCount).map((m) => m.id);
+    const deletedCounts = await deleteMatchesAndDependents(client, pruneIds);
 
     await client.query('COMMIT');
     return {
-      deletedMatchIds: demoIds,
-      deletedDeliveriesCount,
+      prunedMatchIds: pruneIds,
+      retainedCompletedMatchIds: retainedCompleted.map((m) => m.id),
+      deletedCounts,
     };
   } catch (err) {
     await client.query('ROLLBACK').catch(() => {});
@@ -294,7 +513,138 @@ export async function deleteDemoMatchesAndDeliveries(
 }
 
 /**
- * Transactionally removes any previous demo match(es) and their deliveries,
+ * Concurrency-safe automatic demo match rotation with permanent retention enforcement:
+ * - Acquires a transaction-scoped PostgreSQL advisory lock so concurrent completion
+ *   callbacks, restarts, or multiple instances never create duplicate active matches.
+ * - Step 1 (atomic creation transaction): If no active demo match exists, inserts the next
+ *   fixture first and commits. If insertion fails, rolls back without pruning anything.
+ * - Step 2 (atomic retention transaction under the same advisory lock): Only after confirming
+ *   an active demo match exists, retains at most the 2 most recently completed demo matches
+ *   and deletes all older completed demo matches + dependent data. If retention cleanup fails,
+ *   logs the error cleanly without discarding the active match so cleanup retries later.
+ */
+export async function rotateCompletedDemoMatch(
+  pool: pg.Pool,
+  baseMatchId: string,
+  completedMatchId?: string,
+): Promise<RotateDemoMatchResult> {
+  const client = await pool.connect();
+  let created = false;
+  let activeMatch: MatchSnapshot;
+  let completedMatch: MatchSnapshot | null = null;
+
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [
+      buildDemoRotationLockKey(baseMatchId),
+    ]);
+
+    const allRes = await client.query<MatchRow>(
+      `SELECT
+        id, title, status, team_home, team_away, format_overs,
+        current_innings, batting_team, bowling_team, runs, wickets,
+        legal_balls, target_runs, last_seq, result_summary, state_json,
+        created_at, updated_at
+       FROM matches
+       ORDER BY created_at ASC, id ASC`,
+    );
+    const demoMatches = allRes.rows
+      .map(rowToMatchSnapshot)
+      .filter((m) => isDemoMatchId(m.id, baseMatchId));
+
+    completedMatch =
+      (completedMatchId ? demoMatches.find((m) => m.id === completedMatchId) : undefined) ??
+      sortCompletedNewestFirst(demoMatches.filter((m) => m.status === 'completed'))[0] ??
+      null;
+
+    const existingActive = demoMatches.find((m) => m.status !== 'completed');
+    if (existingActive) {
+      activeMatch = existingActive;
+      await client.query('COMMIT');
+    } else {
+      const nextFixture = pickNextDemoFixture(completedMatch?.title);
+      const freshId = generateDemoMatchId(baseMatchId);
+      activeMatch = await insertFreshDemoMatch(client, freshId, nextFixture);
+      created = true;
+      await client.query('COMMIT');
+    }
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+
+  let prunedMatchIds: readonly string[] = [];
+  let retentionDeletedCounts: DemoMatchDependentCounts | undefined;
+  try {
+    const retention = await pruneCompletedDemoMatches(
+      pool,
+      baseMatchId,
+      MAX_RETAINED_COMPLETED_DEMO_MATCHES,
+    );
+    prunedMatchIds = retention.prunedMatchIds;
+    retentionDeletedCounts = retention.deletedCounts;
+    if (prunedMatchIds.length > 0) {
+      console.log(
+        `[demo] Retention pruned ${prunedMatchIds.length} older completed demo match(es) (${retention.deletedCounts.deliveries} deliveries, ${retention.deletedCounts.deliveryCommentary} commentary, ${retention.deletedCounts.predictions} predictions, ${retention.deletedCounts.chatMessages} chat); retained completed=${retention.retainedCompletedMatchIds.length}`,
+      );
+    }
+  } catch (err) {
+    const code =
+      err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : 'ERR';
+    console.error(`[demo] Retention cleanup failed after rotation (${code}); will retry safely later.`);
+  }
+
+  return {
+    created,
+    match: activeMatch,
+    completedMatch,
+    prunedMatchIds,
+    retentionDeletedCounts,
+  };
+}
+
+/**
+ * Transactionally deletes all demo matches and every dependent record belonging exclusively
+ * to those demo matches, under the demo rotation advisory lock.
+ * Leaves non-demo matches, users, and shared daily AI quota logs untouched.
+ */
+export async function deleteDemoMatchesAndDeliveries(
+  pool: pg.Pool,
+  baseMatchId: string,
+): Promise<{
+  deletedMatchIds: string[];
+  deletedDeliveriesCount: number;
+  deletedCounts: DemoMatchDependentCounts;
+}> {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [
+      buildDemoRotationLockKey(baseMatchId),
+    ]);
+    const allRes = await client.query<{ id: string }>('SELECT id FROM matches FOR UPDATE');
+    const demoIds = allRes.rows.map((r) => r.id).filter((id) => isDemoMatchId(id, baseMatchId));
+
+    const deletedCounts = await deleteMatchesAndDependents(client, demoIds);
+
+    await client.query('COMMIT');
+    return {
+      deletedMatchIds: demoIds,
+      deletedDeliveriesCount: deletedCounts.deliveries,
+      deletedCounts,
+    };
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+/**
+ * Transactionally removes any previous demo match(es) and their dependent records,
  * then creates exactly ONE fresh active demo match beginning at seq = 0.
  * Never touches real/unrelated matches or users.
  */
@@ -305,23 +655,18 @@ export async function replaceDemoMatch(
   newMatch: MatchSnapshot;
   deletedMatchIds: string[];
   deletedDeliveriesCount: number;
+  deletedCounts: DemoMatchDependentCounts;
 }> {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [
+      buildDemoRotationLockKey(baseMatchId),
+    ]);
     const allRes = await client.query<{ id: string }>('SELECT id FROM matches FOR UPDATE');
     const demoIds = allRes.rows.map((r) => r.id).filter((id) => isDemoMatchId(id, baseMatchId));
 
-    let deletedDeliveriesCount = 0;
-    if (demoIds.length > 0) {
-      const delBalls = await client.query(
-        'DELETE FROM deliveries WHERE match_id = ANY($1::text[])',
-        [demoIds],
-      );
-      deletedDeliveriesCount = delBalls.rowCount ?? 0;
-
-      await client.query('DELETE FROM matches WHERE id = ANY($1::text[])', [demoIds]);
-    }
+    const deletedCounts = await deleteMatchesAndDependents(client, demoIds);
 
     const freshId = generateDemoMatchId(baseMatchId);
     const newMatch = await insertFreshDemoMatch(client, freshId);
@@ -330,7 +675,8 @@ export async function replaceDemoMatch(
     return {
       newMatch,
       deletedMatchIds: demoIds,
-      deletedDeliveriesCount,
+      deletedDeliveriesCount: deletedCounts.deliveries,
+      deletedCounts,
     };
   } catch (err) {
     await client.query('ROLLBACK').catch(() => {});
@@ -354,8 +700,9 @@ export async function listMatches(pool: pg.Pool): Promise<MatchSnapshot[]> {
 }
 
 /**
- * Returns all non-demo matches plus at most ONE current demo match so the
- * selector never shows stale/historical demo matches.
+ * Returns all non-demo matches, up to the 2 most recently completed demo matches
+ * (matching permanent DB retention so scorecards, balls, commentary, and leaderboards stay accessible),
+ * plus the active demo match.
  */
 export async function listVisibleMatches(
   pool: pg.Pool,
@@ -367,8 +714,15 @@ export async function listVisibleMatches(
   if (demo.length === 0) {
     return nonDemo;
   }
-  const currentDemo = demo.find((m) => m.status !== 'completed') ?? demo[demo.length - 1];
-  return [...nonDemo, currentDemo];
+  const activeDemo = demo.filter((m) => m.status !== 'completed');
+  const completedDemo = sortCompletedNewestFirst(demo.filter((m) => m.status === 'completed'))
+    .slice(0, MAX_VISIBLE_COMPLETED_DEMO_MATCHES)
+    .reverse();
+  const currentDemo = activeDemo.length > 0 ? activeDemo[activeDemo.length - 1] : null;
+  if (!currentDemo) {
+    return [...nonDemo, ...completedDemo];
+  }
+  return [...nonDemo, ...completedDemo, currentDemo];
 }
 
 export async function getMatchById(pool: pg.Pool, matchId: string): Promise<MatchSnapshot | null> {

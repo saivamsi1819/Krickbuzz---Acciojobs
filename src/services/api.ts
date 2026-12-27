@@ -29,16 +29,26 @@ import type {
 export class ApiClientError extends Error {
   readonly status: number;
   readonly code: string;
+  readonly requestId?: string;
 
-  constructor(status: number, code: string, message: string) {
+  constructor(status: number, code: string, message: string, requestId?: string) {
     super(message);
     this.name = 'ApiClientError';
     this.status = status;
     this.code = code;
+    this.requestId = requestId;
   }
 }
 
+function createRequestId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID().slice(0, 8);
+  }
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
 async function parseErrorResponse(response: Response, fallback: string): Promise<ApiClientError> {
+  const requestId = response.headers.get('x-request-id') ?? undefined;
   try {
     const data = (await response.json()) as Partial<ApiErrorResponse>;
     if (data?.error && typeof data.error.message === 'string') {
@@ -46,12 +56,13 @@ async function parseErrorResponse(response: Response, fallback: string): Promise
         response.status,
         typeof data.error.code === 'string' ? data.error.code : 'REQUEST_FAILED',
         data.error.message,
+        requestId,
       );
     }
   } catch {
     // Non-JSON error response; fall back to generic message.
   }
-  return new ApiClientError(response.status, 'REQUEST_FAILED', fallback);
+  return new ApiClientError(response.status, 'REQUEST_FAILED', fallback, requestId);
 }
 
 /**
@@ -296,18 +307,21 @@ export async function askMatchQuestion(
   token: string,
   question: string,
 ): Promise<MatchQaResponse> {
+  const correlationId = createRequestId();
   const response = await fetch(`/api/matches/${encodeURIComponent(matchId)}/qa`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       Accept: 'application/json',
       Authorization: `Bearer ${token}`,
+      'X-Request-Id': correlationId,
     },
     body: JSON.stringify({ question }),
   });
   if (!response.ok) {
     throw await parseErrorResponse(response, 'Unable to answer your question.');
   }
+  const echoedRequestId = response.headers.get('x-request-id') ?? correlationId;
   const data = (await response.json()) as Partial<MatchQaResponse>;
   if (
     typeof data?.answer !== 'string' ||
@@ -319,6 +333,7 @@ export async function askMatchQuestion(
       response.status,
       'INVALID_RESPONSE',
       'Unable to read the answer right now. Please try again.',
+      echoedRequestId,
     );
   }
   return data as MatchQaResponse;

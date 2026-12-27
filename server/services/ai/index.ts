@@ -53,8 +53,16 @@ export type {
 } from './router.ts';
 
 export {
+  buildGreetingResponse,
+  buildOutOfScopeResponse,
+  classifyQaQuestion,
+} from './classifier.ts';
+export type { QaQuestionCategory } from './classifier.ts';
+
+export {
   answerQuestionDeterministically,
   buildUnavailableAiFallbackAnswer,
+  buildUnavailableGeneralCricketFallbackAnswer,
   generateFallbackCommentary,
 } from './fallback.ts';
 export type {
@@ -69,8 +77,10 @@ export type { CommentaryEligibility, CommentaryEventType } from './policy.ts';
 
 export {
   buildCommentaryPrompt,
+  buildGeneralCricketQaPrompt,
   buildMatchQaPrompt,
   COMMENTARY_SYSTEM_INSTRUCTION,
+  CRICKET_GENERAL_SYSTEM_INSTRUCTION,
   MATCH_QA_SYSTEM_INSTRUCTION,
 } from './prompts.ts';
 export type { CommentaryPromptOptions } from './prompts.ts';

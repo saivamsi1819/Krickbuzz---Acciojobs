@@ -208,13 +208,16 @@ describe('Match Q&A root-cause regressions', () => {
     assert.equal(hydrogen, undefined);
   });
 
-  it('defaults GEMINI_QA_MODEL to gemini-3.5-flash-lite and GEMINI_QA_FALLBACK_MODELS to gemini-helium when unset', () => {
+  it('defaults GEMINI_QA_MODEL to gemini-3.5-flash-lite and GEMINI_QA_FALLBACK_MODELS to Flash-Lite fallbacks when unset', () => {
     const defaults = loadServerEnv({});
     assert.equal(defaults.geminiQaModel, 'gemini-3.5-flash-lite');
-    assert.deepEqual(defaults.geminiQaFallbackModels, ['gemini-helium']);
+    assert.deepEqual(defaults.geminiQaFallbackModels, [
+      'gemini-3.1-flash-lite',
+      'gemini-flash-lite-latest',
+    ]);
 
-    const samePrimary = loadServerEnv({ GEMINI_QA_MODEL: 'gemini-helium' });
-    assert.deepEqual(samePrimary.geminiQaFallbackModels, []);
+    const samePrimary = loadServerEnv({ GEMINI_QA_MODEL: 'gemini-3.1-flash-lite' });
+    assert.deepEqual(samePrimary.geminiQaFallbackModels, ['gemini-flash-lite-latest']);
 
     const explicit = loadServerEnv({
       GEMINI_QA_MODEL: 'gemini-helium',
@@ -384,5 +387,107 @@ describe('Match Q&A root-cause regressions', () => {
     assert.equal(trace.budget, 'unavailable');
     assert.equal(trace.geminiCalled, false);
     assert.match(answer.answer, /temporarily unavailable/i);
+  });
+
+  it('propagates valid X-Request-Id, skips AI budget for non-Gemini categories, rejects unauth, and falls back on Gemini 503', async () => {
+    const fake = makeFakePool({});
+    const env = makeEnv({
+      geminiQaModel: 'gemini-3.5-flash-lite',
+      geminiQaFallbackModels: ['gemini-3.1-flash-lite', 'gemini-flash-lite-latest'],
+    });
+    const calledModels: string[] = [];
+
+    const app = createApp({
+      env,
+      pool: fake.pool,
+      qaRateLimiter: new QaRateLimiter({ maxRequests: 20, windowMs: 30_000 }),
+      resolveQaGenerator: (model): AiTextGenerator => ({
+        model,
+        generateText: async () => {
+          throw Object.assign(new Error('503 temporary overload'), { status: 503 });
+        },
+        generateTextWithUsage: async () => {
+          calledModels.push(model);
+          throw Object.assign(new Error('503 temporary overload'), { status: 503 });
+        },
+      }),
+    });
+
+    const server = createServer(app);
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const token = signAccessToken({ userId: 'user-qa-1234', role: 'fan' }, env);
+
+    try {
+      const unauth = await fetch(`${base}/api/matches/demo-qa/qa`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Request-Id': 'req-unauth-1',
+        },
+        body: JSON.stringify({ question: 'Hi' }),
+      });
+      assert.equal(unauth.status, 401);
+      assert.equal(unauth.headers.get('x-request-id'), 'req-unauth-1');
+
+      const badHeader = await fetch(`${base}/api/matches/demo-qa/qa`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          'X-Request-Id': 'bad id!!',
+        },
+        body: JSON.stringify({ question: 'Hi' }),
+      });
+      assert.equal(badHeader.status, 200);
+      const replacedId = badHeader.headers.get('x-request-id');
+      assert.ok(replacedId && replacedId !== 'bad id!!');
+
+      for (const [reqId, question, pattern] of [
+        ['req-greet-01', 'Hi', /live match stats/i],
+        ['req-fact-001', 'What is the current score?', /120\/3/],
+        ['req-scope-01', 'What is the weather tomorrow?', /mainly here to help with cricket/i],
+      ] as const) {
+        const res = await fetch(`${base}/api/matches/demo-qa/qa`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+            'X-Request-Id': reqId,
+          },
+          body: JSON.stringify({ question }),
+        });
+        assert.equal(res.status, 200);
+        assert.equal(res.headers.get('x-request-id'), reqId);
+        const body = (await res.json()) as MatchQaResponse;
+        assert.equal(body.source, 'fallback');
+        assert.match(body.answer, pattern);
+      }
+
+      assert.equal(fake.logs.length, 0);
+      assert.equal(calledModels.length, 0);
+
+      const general = await fetch(`${base}/api/matches/demo-qa/qa`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          'X-Request-Id': 'req-gen-0001',
+        },
+        body: JSON.stringify({ question: 'What is LBW?' }),
+      });
+      assert.equal(general.status, 200);
+      assert.equal(general.headers.get('x-request-id'), 'req-gen-0001');
+      const genBody = (await general.json()) as MatchQaResponse;
+      assert.equal(genBody.source, 'fallback');
+      assert.doesNotMatch(genBody.answer, /cannot be determined/i);
+      assert.match(genBody.answer, /general cricket/i);
+      assert.ok(calledModels.length >= 2);
+      assert.equal(calledModels[0], 'gemini-3.5-flash-lite');
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        server.close((err) => (err ? reject(err) : resolve())),
+      );
+    }
   });
 });

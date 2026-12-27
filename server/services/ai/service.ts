@@ -28,16 +28,25 @@ import type {
   AiModelRouteConfig,
 } from './router.ts';
 import {
+  buildGreetingResponse,
+  buildOutOfScopeResponse,
+  classifyQaQuestion,
+} from './classifier.ts';
+import type { QaQuestionCategory } from './classifier.ts';
+import {
   answerQuestionDeterministically,
   buildUnavailableAiFallbackAnswer,
+  buildUnavailableGeneralCricketFallbackAnswer,
   generateFallbackCommentary,
 } from './fallback.ts';
 import type { MatchQaContext } from './fallback.ts';
 import type { CommentaryEventType } from './policy.ts';
 import {
   buildCommentaryPrompt,
+  buildGeneralCricketQaPrompt,
   buildMatchQaPrompt,
   COMMENTARY_SYSTEM_INSTRUCTION,
+  CRICKET_GENERAL_SYSTEM_INSTRUCTION,
   MATCH_QA_SYSTEM_INSTRUCTION,
 } from './prompts.ts';
 import type { MatchQaCache } from './qaCache.ts';
@@ -286,6 +295,7 @@ export async function generateBudgetedAiCommentaryUpgrade(params: {
 }
 
 export interface QaRequestTrace {
+  category?: QaQuestionCategory;
   path: 'deterministic' | 'cache' | 'gemini' | 'fallback';
   budget: 'skipped' | 'reserved' | 'exhausted' | 'unavailable';
   model: string | null;
@@ -327,8 +337,14 @@ export async function answerMatchQuestion(params: {
     onDiagnostic,
   } = params;
 
-  const deterministic = answerQuestionDeterministically(question, context);
-  if (deterministic !== null) {
+  const category = classifyQaQuestion(question, context);
+  if (trace) {
+    trace.category = category;
+  }
+
+  // Pure greetings & out-of-scope redirects: deterministic, friendly, zero Gemini quota,
+  // and NOT labelled as AI/Gemini-generated answers.
+  if (category === 'GREETING' || category === 'OUT_OF_SCOPE') {
     if (trace) {
       trace.path = 'deterministic';
       trace.budget = 'skipped';
@@ -342,13 +358,42 @@ export async function answerMatchQuestion(params: {
       }).catch(() => undefined);
     }
     return {
-      answer: deterministic,
+      answer:
+        category === 'GREETING'
+          ? buildGreetingResponse(question)
+          : buildOutOfScopeResponse(),
       source: 'fallback',
       groundedSeq: context.match.seq,
     };
   }
 
-  if (qaCache) {
+  // Live factual match questions check deterministic PostgreSQL lookups first.
+  if (category === 'MATCH_FACTUAL') {
+    const deterministic = answerQuestionDeterministically(question, context);
+    if (deterministic !== null) {
+      if (trace) {
+        trace.path = 'deterministic';
+        trace.budget = 'skipped';
+        trace.geminiCalled = false;
+      }
+      if (pool) {
+        await recordAiFallback(pool, {
+          feature: 'qa',
+          matchId: context.match.id,
+          reason: 'deterministic_qa',
+        }).catch(() => undefined);
+      }
+      return {
+        answer: deterministic,
+        source: 'fallback',
+        groundedSeq: context.match.seq,
+      };
+    }
+  }
+
+  const isGeneralCricket = category === 'CRICKET_GENERAL';
+
+  if (!isGeneralCricket && qaCache) {
     const cached = qaCache.get(context.match, question);
     if (cached) {
       if (trace) {
@@ -366,6 +411,13 @@ export async function answerMatchQuestion(params: {
       return cached;
     }
   }
+
+  const buildUnavailableAnswer = (
+    reason: 'unavailable' | 'budget_exhausted' | 'budget_unavailable' | 'quota_error',
+  ) =>
+    isGeneralCricket
+      ? buildUnavailableGeneralCricketFallbackAnswer(reason)
+      : buildUnavailableAiFallbackAnswer(context, reason);
 
   const effectiveRoute: AiModelRouteConfig | null = modelRoute
     ? modelRoute
@@ -391,7 +443,7 @@ export async function answerMatchQuestion(params: {
       }).catch(() => undefined);
     }
     return {
-      answer: buildUnavailableAiFallbackAnswer(context, 'unavailable'),
+      answer: buildUnavailableAnswer('unavailable'),
       source: 'fallback',
       groundedSeq: context.match.seq,
     };
@@ -403,12 +455,16 @@ export async function answerMatchQuestion(params: {
     route: effectiveRoute,
     pool,
     policy,
-    eventType: 'qa_open_ended',
+    eventType: isGeneralCricket ? 'qa_general_cricket' : 'qa_open_ended',
     bypassMinInterval: true,
     resolveGenerator: effectiveResolver,
     request: {
-      systemInstruction: MATCH_QA_SYSTEM_INSTRUCTION,
-      prompt: buildMatchQaPrompt(question, context),
+      systemInstruction: isGeneralCricket
+        ? CRICKET_GENERAL_SYSTEM_INSTRUCTION
+        : MATCH_QA_SYSTEM_INSTRUCTION,
+      prompt: isGeneralCricket
+        ? buildGeneralCricketQaPrompt(question)
+        : buildMatchQaPrompt(question, context),
       maxOutputTokens: policy?.qaMaxOutputTokens ?? AI_QA_MAX_OUTPUT_TOKENS,
     },
     sanitizeText: (raw) => sanitizeAiText(raw, 800),
@@ -430,7 +486,9 @@ export async function answerMatchQuestion(params: {
       source: 'gemini',
       groundedSeq: context.match.seq,
     };
-    qaCache?.set(context.match, question, response);
+    if (!isGeneralCricket) {
+      qaCache?.set(context.match, question, response);
+    }
     return response;
   }
 
@@ -461,7 +519,7 @@ export async function answerMatchQuestion(params: {
       }).catch(() => undefined);
     }
     return {
-      answer: buildUnavailableAiFallbackAnswer(context, 'unavailable'),
+      answer: buildUnavailableAnswer('unavailable'),
       source: 'fallback',
       groundedSeq: context.match.seq,
     };
@@ -476,7 +534,7 @@ export async function answerMatchQuestion(params: {
       }).catch(() => undefined);
     }
     return {
-      answer: buildUnavailableAiFallbackAnswer(context, 'budget_exhausted'),
+      answer: buildUnavailableAnswer('budget_exhausted'),
       source: 'fallback',
       groundedSeq: context.match.seq,
     };
@@ -491,7 +549,7 @@ export async function answerMatchQuestion(params: {
       }).catch(() => undefined);
     }
     return {
-      answer: buildUnavailableAiFallbackAnswer(context, 'budget_unavailable'),
+      answer: buildUnavailableAnswer('budget_unavailable'),
       source: 'fallback',
       groundedSeq: context.match.seq,
     };
@@ -510,8 +568,7 @@ export async function answerMatchQuestion(params: {
     }).catch(() => undefined);
   }
   return {
-    answer: buildUnavailableAiFallbackAnswer(
-      context,
+    answer: buildUnavailableAnswer(
       routed.reason === 'quota_error' ? 'quota_error' : 'unavailable',
     ),
     source: 'fallback',

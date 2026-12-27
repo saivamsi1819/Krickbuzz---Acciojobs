@@ -34,6 +34,12 @@ import type {
 } from '../services/ai/index.ts';
 
 const MATCH_ID_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/;
+const REQUEST_ID_PATTERN = /^[a-zA-Z0-9_-]{6,64}$/;
+
+function resolveRequestId(rawHeader: string | undefined): string {
+  const trimmed = rawHeader?.trim();
+  return trimmed && REQUEST_ID_PATTERN.test(trimmed) ? trimmed : randomUUID().slice(0, 8);
+}
 
 export interface AiRouterDeps {
   readonly getDbPool: () => pg.Pool;
@@ -110,14 +116,17 @@ export function createAiRouter(deps: AiRouterDeps): Router {
   router.post(
     '/matches/:id/qa',
     (req, res, next) => {
-      const reqId = randomUUID().slice(0, 8);
+      const reqId = resolveRequestId(req.header('x-request-id'));
+      const clientProvided = Boolean(req.header('x-request-id')?.trim());
       res.locals.qaReqId = reqId;
       res.locals.qaStartedAt = Date.now();
       res.setHeader('X-Request-Id', reqId);
       const rawMatchId = String(req.params.id ?? '');
       const safeMatch = MATCH_ID_PATTERN.test(rawMatchId) ? rawMatchId : 'invalid';
       const hasAuthHeader = Boolean(req.header('authorization'));
-      console.log(`[qa] req=${reqId} match=${safeMatch} stage=received hasAuthHeader=${hasAuthHeader}`);
+      console.log(
+        `[qa] req=${reqId} match=${safeMatch} stage=received hasAuthHeader=${hasAuthHeader} clientReqId=${clientProvided}`,
+      );
       next();
     },
     requireAuth,
@@ -201,7 +210,7 @@ export function createAiRouter(deps: AiRouterDeps): Router {
 
         const elapsedMs = Date.now() - startedAt;
         console.log(
-          `[qa] req=${reqId} match=${matchId} user=${userTag} stage=done contextOk=${contextOk} path=${trace.path} budget=${trace.budget} model=${trace.model ?? 'none'} geminiCalled=${trace.geminiCalled} fallback=${trace.usedFallback} errorCode=${trace.errorCode ?? 'none'} http=${trace.httpStatus ?? 'none'} source=${answer.source} groundedSeq=${answer.groundedSeq} answerLen=${answer.answer.length} status=200 ms=${elapsedMs}`,
+          `[qa] req=${reqId} match=${matchId} user=${userTag} stage=done category=${trace.category ?? 'unknown'} contextOk=${contextOk} path=${trace.path} budget=${trace.budget} model=${trace.model ?? 'none'} geminiCalled=${trace.geminiCalled} fallback=${trace.usedFallback} errorCode=${trace.errorCode ?? 'none'} http=${trace.httpStatus ?? 'none'} source=${answer.source} groundedSeq=${answer.groundedSeq} answerLen=${answer.answer.length} status=200 ms=${elapsedMs}`,
         );
         res.status(200).json(answer);
       } catch (err) {

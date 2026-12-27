@@ -223,7 +223,7 @@ export function MatchQaPanel({
                         : 'text-[var(--kb-ink-secondary)]'
                     }`}
                   >
-                    {item.source === 'gemini' ? 'AI Answer' : 'Grounded Lookup'}
+                    {item.source === 'gemini' ? 'AI Answer' : 'Direct Answer'}
                   </span>
                   <span aria-hidden="true">·</span>
                   <span className="font-mono">seq #{item.groundedSeq}</span>

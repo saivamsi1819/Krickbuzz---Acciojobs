@@ -573,7 +573,8 @@ describe('AI Optimization: Env model routing & policy config', () => {
     assert.equal(defaults.aiPolicy.overSummariesEnabled, false);
     assert.equal(defaults.aiPolicy.maxCommentaryPerMatch, 30);
     assert.equal(defaults.aiPolicy.maxQaPerMatch, 15);
-    assert.equal(defaults.aiPolicy.maxDailyRequests, 150);
+    assert.equal(defaults.aiPolicy.maxDailyRequests, 400);
+    assert.equal(defaults.aiPolicy.maxDailyQaRequests, 200);
 
     const legacy = loadServerEnv({ GEMINI_MODEL: 'gemini-custom-legacy' });
     assert.equal(legacy.geminiCommentaryModel, 'gemini-custom-legacy');

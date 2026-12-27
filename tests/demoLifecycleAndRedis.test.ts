@@ -100,6 +100,10 @@ interface FakeMatchRow {
 function createFakeLifecyclePool(initialMatches: FakeMatchRow[], initialDeliveries: Array<{ match_id: string; seq: number }>) {
   const matches = [...initialMatches];
   const deliveries = [...initialDeliveries];
+  const commentary: Array<{ match_id: string; seq: number }> = [];
+  const predictions: Array<{ match_id: string; user_id: string }> = [];
+  const chatMessages: Array<{ match_id: string; user_id: string }> = [];
+  const aiLogs: Array<{ id: number; match_id: string | null }> = [];
   const users = [{ id: 'u1', email: 'fan@example.com' }];
 
   const query = async (sql: string, params: unknown[] = []) => {
@@ -107,8 +111,35 @@ function createFakeLifecyclePool(initialMatches: FakeMatchRow[], initialDeliveri
     if (normalized === 'BEGIN' || normalized === 'COMMIT' || normalized === 'ROLLBACK') {
       return { rows: [], rowCount: 0 };
     }
+    if (normalized.includes('pg_advisory_xact_lock')) {
+      return { rows: [{ pg_advisory_xact_lock: '' }], rowCount: 1 };
+    }
     if (normalized.includes('SELECT id FROM matches FOR UPDATE')) {
       return { rows: matches.map((m) => ({ id: m.id })), rowCount: matches.length };
+    }
+    if (normalized.includes('DELETE FROM delivery_commentary WHERE match_id = ANY')) {
+      const ids = new Set(params[0] as string[]);
+      const before = commentary.length;
+      for (let i = commentary.length - 1; i >= 0; i -= 1) {
+        if (ids.has(commentary[i].match_id)) commentary.splice(i, 1);
+      }
+      return { rows: [], rowCount: before - commentary.length };
+    }
+    if (normalized.includes('DELETE FROM predictions WHERE match_id = ANY')) {
+      const ids = new Set(params[0] as string[]);
+      const before = predictions.length;
+      for (let i = predictions.length - 1; i >= 0; i -= 1) {
+        if (ids.has(predictions[i].match_id)) predictions.splice(i, 1);
+      }
+      return { rows: [], rowCount: before - predictions.length };
+    }
+    if (normalized.includes('DELETE FROM chat_messages WHERE match_id = ANY')) {
+      const ids = new Set(params[0] as string[]);
+      const before = chatMessages.length;
+      for (let i = chatMessages.length - 1; i >= 0; i -= 1) {
+        if (ids.has(chatMessages[i].match_id)) chatMessages.splice(i, 1);
+      }
+      return { rows: [], rowCount: before - chatMessages.length };
     }
     if (normalized.includes('DELETE FROM deliveries WHERE match_id = ANY')) {
       const ids = new Set(params[0] as string[]);
@@ -117,6 +148,17 @@ function createFakeLifecyclePool(initialMatches: FakeMatchRow[], initialDeliveri
         if (ids.has(deliveries[i].match_id)) deliveries.splice(i, 1);
       }
       return { rows: [], rowCount: before - deliveries.length };
+    }
+    if (normalized.includes('UPDATE ai_request_log SET match_id = NULL WHERE match_id = ANY')) {
+      const ids = new Set(params[0] as string[]);
+      let changed = 0;
+      for (const log of aiLogs) {
+        if (log.match_id !== null && ids.has(log.match_id)) {
+          log.match_id = null;
+          changed += 1;
+        }
+      }
+      return { rows: [], rowCount: changed };
     }
     if (normalized.includes('DELETE FROM matches WHERE id = ANY')) {
       const ids = new Set(params[0] as string[]);
@@ -370,6 +412,9 @@ describe('Single-current-demo-match lifecycle', () => {
     await new Promise<void>((resolve) => prodServer.listen(0, '127.0.0.1', () => resolve()));
     const prodPort = (prodServer.address() as AddressInfo).port;
     try {
+      const auditRes = await fetch(`http://127.0.0.1:${prodPort}/api/dev/demo-match/audit`);
+      assert.equal(auditRes.status, 404);
+
       const resetRes = await fetch(`http://127.0.0.1:${prodPort}/api/dev/demo-match/reset`, {
         method: 'POST',
       });

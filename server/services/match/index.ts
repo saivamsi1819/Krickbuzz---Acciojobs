@@ -9,12 +9,21 @@ export {
   generateDemoMatchId,
   getMatchById,
   getMatchDeliveries,
+  inspectDemoMatchesAudit,
   isDemoMatchId,
   listMatches,
   listVisibleMatches,
+  pruneCompletedDemoMatches,
   recordDeliveryTransaction,
   replaceDemoMatch,
   resolveActiveMatch,
+  rotateCompletedDemoMatch,
+} from './repository.ts';
+export type {
+  DemoCleanupAudit,
+  DemoMatchDependentCounts,
+  DemoRetentionResult,
+  RotateDemoMatchResult,
 } from './repository.ts';
 export {
   applyDeliveryToMatch,
@@ -22,9 +31,11 @@ export {
   calculateScoreFromDeliveries,
   computeDeliveryPosition,
   createInitialMatchState,
+  DEMO_FIXTURES,
   formatOvers,
   getActivePlayers,
   isLegalDelivery,
+  pickNextDemoFixture,
   toMatchSnapshot,
   validateDeliveryInput,
 } from './scoring.ts';
@@ -32,6 +43,7 @@ export type {
   ApplyDeliveryResult,
   ComputedDelivery,
   DeliveryInput,
+  DemoFixture,
   InningsSummary,
   MatchDomainState,
   MatchStateJson,

@@ -106,6 +106,195 @@ export const DEFAULT_AWAY_LINEUP: readonly string[] = [
   'O. Price',
 ];
 
+export interface DemoFixture {
+  readonly title: string;
+  readonly teamHome: string;
+  readonly teamAway: string;
+  readonly homeLineup: readonly string[];
+  readonly awayLineup: readonly string[];
+}
+
+export const DEMO_FIXTURES: readonly DemoFixture[] = [
+  {
+    title: 'Royal Strikers vs Coastal Titans',
+    teamHome: 'Royal Strikers',
+    teamAway: 'Coastal Titans',
+    homeLineup: DEFAULT_HOME_LINEUP,
+    awayLineup: DEFAULT_AWAY_LINEUP,
+  },
+  {
+    title: 'Northern Wolves vs Deccan Warriors',
+    teamHome: 'Northern Wolves',
+    teamAway: 'Deccan Warriors',
+    homeLineup: [
+      'A. Kapoor',
+      'S. Menon',
+      'R. Kulkarni',
+      'N. Bhatia',
+      'K. Deshmukh',
+      'H. Chauhan',
+      'V. Tiwari',
+      'M. Shetty',
+      'B. Rathore',
+      'T. Gill',
+      'U. Joshi',
+    ],
+    awayLineup: [
+      'Y. Reddy',
+      'J. Rao',
+      'S. Nambiar',
+      'R. Chawla',
+      'P. Gokhale',
+      'D. Bose',
+      'R. Subramani',
+      'T. Mathew',
+      'A. Banerjee',
+      'K. Hegde',
+      'S. Varma',
+    ],
+  },
+  {
+    title: 'Emerald XI vs Desert Falcons',
+    teamHome: 'Emerald XI',
+    teamAway: 'Desert Falcons',
+    homeLineup: [
+      'F. Siddiqui',
+      'M. Tariq',
+      'B. Hussain',
+      'I. Qureshi',
+      'S. Mirza',
+      'A. Mahmood',
+      'Z. Abbas',
+      'R. Latif',
+      'H. Nadeem',
+      'N. Rashid',
+      'U. Farid',
+    ],
+    awayLineup: [
+      'D. Carter',
+      'M. Bennett',
+      'T. Dawson',
+      'G. Foster',
+      'L. Turner',
+      'C. Hughes',
+      'B. Morgan',
+      'P. Clarke',
+      'E. Wright',
+      'A. Cooper',
+      'J. Evans',
+    ],
+  },
+  {
+    title: 'Harbour Kings vs Highland Blasters',
+    teamHome: 'Harbour Kings',
+    teamAway: 'Highland Blasters',
+    homeLineup: [
+      'P. Harrison',
+      'J. Baker',
+      'D. Chapman',
+      'H. Grant',
+      'L. Barker',
+      'S. Palmer',
+      'M. Ellis',
+      'C. Spencer',
+      'A. Watts',
+      'R. Walsh',
+      'N. Dixon',
+    ],
+    awayLineup: [
+      'Q. Botha',
+      'R. Pretorius',
+      'K. Naidoo',
+      'T. Mokoena',
+      'D. Jacobs',
+      'M. Steyn',
+      'S. Pillay',
+      'G. Coetzee',
+      'A. Meyer',
+      'L. Dube',
+      'V. Louw',
+    ],
+  },
+  {
+    title: 'Southern Comets vs Metro Mavericks',
+    teamHome: 'Southern Comets',
+    teamAway: 'Metro Mavericks',
+    homeLineup: [
+      'D. McKenzie',
+      'F. Sinclair',
+      'K. Reid',
+      'M. Campbell',
+      'G. Stewart',
+      'H. Kerr',
+      'L. Fraser',
+      'T. Murray',
+      'B. Ross',
+      'J. Douglas',
+      'I. Wallace',
+    ],
+    awayLineup: [
+      'S. Kulkarni',
+      'I. Malhotra',
+      'A. Saxena',
+      'H. Sethi',
+      'R. Rawat',
+      'V. Mehta',
+      'N. Grover',
+      'J. Arora',
+      'P. Khare',
+      'M. Dubey',
+      'K. Tandon',
+    ],
+  },
+  {
+    title: 'Bayview Chargers vs Capital Knights',
+    teamHome: 'Bayview Chargers',
+    teamAway: 'Capital Knights',
+    homeLineup: [
+      'K. Fernando',
+      'P. Perera',
+      'C. Silva',
+      'A. Jayawardena',
+      'D. Wijesinghe',
+      'R. De Silva',
+      'N. Gunasekara',
+      'M. Wickrama',
+      'L. Ranatunga',
+      'T. Bandaran',
+      'S. Samarasekara',
+    ],
+    awayLineup: [
+      'B. Charles',
+      'K. Lewis',
+      'N. Thomas',
+      'S. Edwards',
+      'R. Gordon',
+      'A. Campbell',
+      'J. Clarke',
+      'M. Browne',
+      'D. Phillips',
+      'E. Murray',
+      'G. Henry',
+    ],
+  },
+];
+
+/**
+ * Selects the next fixture in rotation, guaranteeing it differs from the excluded title.
+ */
+export function pickNextDemoFixture(excludeTitle?: string | null): DemoFixture {
+  if (!excludeTitle) {
+    return DEMO_FIXTURES[0];
+  }
+  const idx = DEMO_FIXTURES.findIndex(
+    (fixture) => fixture.title.toLowerCase() === excludeTitle.toLowerCase(),
+  );
+  if (idx >= 0) {
+    return DEMO_FIXTURES[(idx + 1) % DEMO_FIXTURES.length];
+  }
+  return DEMO_FIXTURES.find((f) => f.title !== excludeTitle) ?? DEMO_FIXTURES[0];
+}
+
 const FIRST_BOWLER_INDEX = 6;
 const MAX_WICKETS = 10;
 
@@ -477,6 +666,10 @@ export function createInitialMatchState(
   teamHome: string,
   teamAway: string,
   formatOversCount: number = 20,
+  lineups?: {
+    readonly homeLineup: readonly string[];
+    readonly awayLineup: readonly string[];
+  },
 ): MatchDomainState {
   return {
     id,
@@ -495,8 +688,8 @@ export function createInitialMatchState(
     lastSeq: 0,
     resultSummary: null,
     stateJson: {
-      homeLineup: DEFAULT_HOME_LINEUP,
-      awayLineup: DEFAULT_AWAY_LINEUP,
+      homeLineup: lineups?.homeLineup ?? DEFAULT_HOME_LINEUP,
+      awayLineup: lineups?.awayLineup ?? DEFAULT_AWAY_LINEUP,
       strikerIndex: 0,
       nonStrikerIndex: 1,
       nextBatterIndex: 2,

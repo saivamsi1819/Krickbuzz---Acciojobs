@@ -379,6 +379,11 @@ export interface WsDemoResetPayload {
   match: MatchSnapshot;
 }
 
+export interface WsDemoRotatedPayload {
+  completedMatch: MatchSnapshot;
+  match: MatchSnapshot;
+}
+
 export interface StartNewDemoMatchResponse {
   match: MatchSnapshot;
   deletedMatchIds: string[];
@@ -393,6 +398,7 @@ export type WsServerEvent =
   | WsBallEvent
   | WsEnvelope<'replay:complete', WsReplayCompletePayload>
   | WsEnvelope<'demo:reset', WsDemoResetPayload>
+  | WsEnvelope<'demo:rotated', WsDemoRotatedPayload>
   | WsEnvelope<'prediction:settled', WsPredictionSettledPayload>
   | WsEnvelope<'chat:message', ChatMessage>
   | WsEnvelope<'commentary:added', WsCommentaryAddedPayload>;

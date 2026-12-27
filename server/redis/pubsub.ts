@@ -13,6 +13,7 @@ import {
   REDIS_COMMENTARY_CHANNEL_PATTERN,
   REDIS_COMMENTARY_CHANNEL_PREFIX,
   REDIS_DEMO_RESET_CHANNEL,
+  REDIS_DEMO_ROTATED_CHANNEL,
   REDIS_PREDICTION_CHANNEL_PATTERN,
   REDIS_PREDICTION_CHANNEL_PREFIX,
 } from '../../shared/constants.ts';
@@ -24,6 +25,7 @@ import type {
   RedisConnectionState,
   WsCommentaryAddedPayload,
   WsDemoResetPayload,
+  WsDemoRotatedPayload,
   WsPredictionSettledPayload,
 } from '../../shared/contracts.ts';
 import { validateRedisUrl } from '../config/env.ts';
@@ -63,6 +65,13 @@ export interface RedisDemoResetMessage {
   readonly publishedAt: string;
 }
 
+export interface RedisDemoRotatedMessage {
+  readonly type: 'demo:rotated';
+  readonly instanceId: string;
+  readonly payload: WsDemoRotatedPayload;
+  readonly publishedAt: string;
+}
+
 export interface RedisChatEventMessage {
   readonly type: 'chat:message';
   readonly instanceId: string;
@@ -90,6 +99,7 @@ export interface RedisCommentaryAddedMessage {
 export interface RedisPubSubHandlers {
   readonly onBallEvent?: (event: RedisBallEventMessage) => void;
   readonly onDemoReset?: (event: RedisDemoResetMessage) => void;
+  readonly onDemoRotated?: (event: RedisDemoRotatedMessage) => void;
   readonly onChatMessage?: (event: RedisChatEventMessage) => void;
   readonly onPredictionSettled?: (event: RedisPredictionSettledMessage) => void;
   readonly onCommentaryAdded?: (event: RedisCommentaryAddedMessage) => void;
@@ -117,6 +127,7 @@ export interface RedisPubSubBus {
   start: () => Promise<void>;
   publishBall: (match: MatchSnapshot, ball: DeliveryRecord) => Promise<PublishOutcome>;
   publishDemoReset: (payload: WsDemoResetPayload) => Promise<PublishOutcome>;
+  publishDemoRotated: (payload: WsDemoRotatedPayload) => Promise<PublishOutcome>;
   publishChatMessage: (message: ChatMessage) => Promise<PublishOutcome>;
   publishPredictionSettled: (payload: WsPredictionSettledPayload) => Promise<PublishOutcome>;
   publishCommentary: (payload: WsCommentaryAddedPayload) => Promise<PublishOutcome>;
@@ -215,6 +226,23 @@ function isValidResetMessage(parsed: unknown): parsed is RedisDemoResetMessage {
     candidate.payload.match !== null &&
     typeof candidate.payload.match.id === 'string' &&
     Array.isArray(candidate.payload.previousMatchIds)
+  );
+}
+
+function isValidRotatedMessage(parsed: unknown): parsed is RedisDemoRotatedMessage {
+  if (typeof parsed !== 'object' || parsed === null) return false;
+  const candidate = parsed as Partial<RedisDemoRotatedMessage>;
+  return (
+    candidate.type === 'demo:rotated' &&
+    typeof candidate.instanceId === 'string' &&
+    typeof candidate.payload === 'object' &&
+    candidate.payload !== null &&
+    typeof candidate.payload.match === 'object' &&
+    candidate.payload.match !== null &&
+    typeof candidate.payload.match.id === 'string' &&
+    typeof candidate.payload.completedMatch === 'object' &&
+    candidate.payload.completedMatch !== null &&
+    typeof candidate.payload.completedMatch.id === 'string'
   );
 }
 
@@ -461,6 +489,26 @@ export function createRedisPubSubBus(options: RedisPubSubOptions): RedisPubSubBu
     options.handlers?.onDemoReset?.(parsed);
   }
 
+  function handleIncomingRotated(rawMessage: string, channel: string): void {
+    if (channel !== REDIS_DEMO_ROTATED_CHANNEL) {
+      return;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawMessage);
+    } catch {
+      return;
+    }
+    if (!isValidRotatedMessage(parsed)) {
+      return;
+    }
+    const dedupKey = `rotate:${parsed.payload.match.id}`;
+    if (!rememberAndCheckNew(dedupKey)) {
+      return;
+    }
+    options.handlers?.onDemoRotated?.(parsed);
+  }
+
   function handleIncomingChat(rawMessage: string, channel: string): void {
     let parsed: unknown;
     try {
@@ -560,6 +608,7 @@ export function createRedisPubSubBus(options: RedisPubSubOptions): RedisPubSubBu
       await subscriber.pSubscribe(REDIS_PREDICTION_CHANNEL_PATTERN, handleIncomingPredictionSettled);
       await subscriber.pSubscribe(REDIS_COMMENTARY_CHANNEL_PATTERN, handleIncomingCommentary);
       await subscriber.subscribe(REDIS_DEMO_RESET_CHANNEL, handleIncomingReset);
+      await subscriber.subscribe(REDIS_DEMO_ROTATED_CHANNEL, handleIncomingRotated);
 
       syncConnectedState();
     } catch (err) {
@@ -639,6 +688,32 @@ export function createRedisPubSubBus(options: RedisPubSubOptions): RedisPubSubBu
     } catch (err) {
       publisherConnected = false;
       logSafeError('publish-demo-reset', err);
+      updateStatus('error');
+      return { published: false, reason: 'publish_error' };
+    }
+  }
+
+  async function publishDemoRotated(payload: WsDemoRotatedPayload): Promise<PublishOutcome> {
+    if (!configured) {
+      return { published: false, reason: 'missing_config' };
+    }
+    if (!publisher || !publisherConnected || !publisher.isReady) {
+      return { published: false, reason: 'redis_unavailable' };
+    }
+
+    const message: RedisDemoRotatedMessage = {
+      type: 'demo:rotated',
+      instanceId,
+      payload,
+      publishedAt: new Date().toISOString(),
+    };
+
+    try {
+      await publisher.publish(REDIS_DEMO_ROTATED_CHANNEL, JSON.stringify(message));
+      return { published: true };
+    } catch (err) {
+      publisherConnected = false;
+      logSafeError('publish-demo-rotated', err);
       updateStatus('error');
       return { published: false, reason: 'publish_error' };
     }
@@ -769,6 +844,7 @@ export function createRedisPubSubBus(options: RedisPubSubOptions): RedisPubSubBu
     start,
     publishBall,
     publishDemoReset,
+    publishDemoRotated,
     publishChatMessage,
     publishPredictionSettled,
     publishCommentary,
