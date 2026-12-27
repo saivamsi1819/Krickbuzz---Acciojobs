@@ -422,7 +422,8 @@ async function startServer(): Promise<void> {
     const distDir = path.resolve(__dirname, 'dist');
     const indexHtmlPath = path.join(distDir, 'index.html');
 
-    if (fs.existsSync(distDir)) {
+    if (fs.existsSync(distDir) && fs.existsSync(indexHtmlPath)) {
+      console.log(`[server] Serving production frontend static files from ${distDir}`);
       app.use(express.static(distDir));
       app.get('*', (req, res, next) => {
         if (req.path.startsWith('/api') || req.path.startsWith('/ws')) {
@@ -432,7 +433,7 @@ async function startServer(): Promise<void> {
         res.sendFile(indexHtmlPath);
       });
     } else {
-      console.warn('[server] Production dist/ directory not found. Run "npm run build" first.');
+      console.warn('[server] Production dist/index.html not found. Run "npm run build" first.');
     }
   }
 
