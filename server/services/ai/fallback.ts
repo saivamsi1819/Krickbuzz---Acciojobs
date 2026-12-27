@@ -114,7 +114,11 @@ export function answerQuestionDeterministically(
   }
 
   // Runs required to win
-  if (/\b(required|runs needed|need to win|to win|chase|target)\b/.test(q)) {
+  if (
+    /\b(runs? required|required runs?|runs? needed|need to win|needed to win|to win|what(?:'s| is) the target|target score|chase target|runs? left to chase|left to chase)\b|^target\??$/.test(
+      q,
+    )
+  ) {
     if (match.status === 'completed') {
       return match.resultSummary
         ? `This match has already ended: ${match.resultSummary}.`

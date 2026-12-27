@@ -107,94 +107,114 @@ export function createAiRouter(deps: AiRouterDeps): Router {
     }
   });
 
-  router.post('/matches/:id/qa', requireAuth, async (req, res, next) => {
-    const reqId = randomUUID().slice(0, 8);
-    const startedAt = Date.now();
-    res.setHeader('X-Request-Id', reqId);
-
-    const authReq = req as AuthenticatedRequest;
-    const rawMatchId = String(req.params.id ?? '');
-    const userTag = authReq.user?.id ? authReq.user.id.slice(0, 8) : 'none';
-    let stage = 'init';
-    let contextOk = false;
-    const trace: QaRequestTrace = {
-      path: 'fallback',
-      budget: 'skipped',
-      model: null,
-      geminiCalled: false,
-      usedFallback: false,
-      errorCode: null,
-      httpStatus: null,
-    };
-
-    try {
-      if (!authReq.user) {
-        stage = 'auth';
-        throw new AppError(401, 'UNAUTHORIZED', 'Authentication is required.');
-      }
-
-      stage = 'validate';
-      const matchId = validateMatchId(rawMatchId);
-      const rawBody = typeof req.body === 'object' && req.body !== null ? req.body : {};
-      const validated = validateMatchQuestion((rawBody as { question?: unknown }).question);
-      if (!validated.ok) {
-        throw new AppError(400, validated.code, validated.message);
-      }
-
-      stage = 'rate_limit';
-      const rateCheck = qaRateLimiter.checkAndConsume(authReq.user.id);
-      if (!rateCheck.allowed) {
-        res.setHeader('Retry-After', String(rateCheck.retryAfterSeconds));
-        throw new AppError(
-          429,
-          'RATE_LIMITED',
-          'Too many questions sent recently. Please wait a moment and try again.',
-        );
-      }
-
-      stage = 'context';
-      const pool = deps.getDbPool();
-      const context = await getMatchQaContext(pool, matchId);
-      contextOk = true;
-
-      stage = 'answer';
-      const qaGenerator = deps.getQaAiGenerator?.() ?? deps.getAiGenerator?.() ?? null;
-      const answer: MatchQaResponse = await answerMatchQuestion({
-        question: validated.question,
-        context,
-        aiGenerator: qaGenerator,
-        modelRoute: deps.resolveQaGenerator
-          ? {
-              primaryModel: deps.env.geminiQaModel,
-              fallbackModels: deps.env.geminiQaFallbackModels,
-              maxFallbackAttempts: deps.env.aiPolicy.maxFallbackAttempts,
-            }
-          : undefined,
-        resolveGenerator: deps.resolveQaGenerator,
-        pool,
-        policy: deps.env.aiPolicy,
-        qaCache,
-        availabilityTracker: deps.availabilityTracker,
-        trace,
-        onDiagnostic: (msg) => console.warn(`[qa] req=${reqId} ${msg}`),
-      });
-
-      const elapsedMs = Date.now() - startedAt;
-      console.log(
-        `[qa] req=${reqId} match=${matchId} user=${userTag} stage=done contextOk=${contextOk} path=${trace.path} budget=${trace.budget} model=${trace.model ?? 'none'} geminiCalled=${trace.geminiCalled} fallback=${trace.usedFallback} errorCode=${trace.errorCode ?? 'none'} http=${trace.httpStatus ?? 'none'} status=200 ms=${elapsedMs}`,
-      );
-      res.status(200).json(answer);
-    } catch (err) {
-      const elapsedMs = Date.now() - startedAt;
-      const status = err instanceof AppError ? err.statusCode : 500;
-      const code = err instanceof AppError ? err.code : sanitizeDbError(err).code;
+  router.post(
+    '/matches/:id/qa',
+    (req, res, next) => {
+      const reqId = randomUUID().slice(0, 8);
+      res.locals.qaReqId = reqId;
+      res.locals.qaStartedAt = Date.now();
+      res.setHeader('X-Request-Id', reqId);
+      const rawMatchId = String(req.params.id ?? '');
       const safeMatch = MATCH_ID_PATTERN.test(rawMatchId) ? rawMatchId : 'invalid';
-      console.warn(
-        `[qa] req=${reqId} match=${safeMatch} user=${userTag} stage=${stage} contextOk=${contextOk} errorCode=${code} status=${status} ms=${elapsedMs}`,
-      );
-      next(err);
-    }
-  });
+      const hasAuthHeader = Boolean(req.header('authorization'));
+      console.log(`[qa] req=${reqId} match=${safeMatch} stage=received hasAuthHeader=${hasAuthHeader}`);
+      next();
+    },
+    requireAuth,
+    async (req, res, next) => {
+      const reqId = typeof res.locals.qaReqId === 'string' ? res.locals.qaReqId : randomUUID().slice(0, 8);
+      const startedAt = typeof res.locals.qaStartedAt === 'number' ? res.locals.qaStartedAt : Date.now();
+      res.setHeader('X-Request-Id', reqId);
+
+      const authReq = req as AuthenticatedRequest;
+      const rawMatchId = String(req.params.id ?? '');
+      const safeMatch = MATCH_ID_PATTERN.test(rawMatchId) ? rawMatchId : 'invalid';
+      const userTag = authReq.user?.id ? authReq.user.id.slice(0, 8) : 'none';
+      let stage = 'auth';
+      let contextOk = false;
+      const trace: QaRequestTrace = {
+        path: 'fallback',
+        budget: 'skipped',
+        model: null,
+        geminiCalled: false,
+        usedFallback: false,
+        errorCode: null,
+        httpStatus: null,
+      };
+
+      try {
+        if (!authReq.user) {
+          throw new AppError(401, 'UNAUTHORIZED', 'Authentication is required.');
+        }
+        console.log(`[qa] req=${reqId} match=${safeMatch} user=${userTag} stage=auth_ok`);
+
+        stage = 'validate';
+        const matchId = validateMatchId(rawMatchId);
+        const rawBody = typeof req.body === 'object' && req.body !== null ? req.body : {};
+        const validated = validateMatchQuestion((rawBody as { question?: unknown }).question);
+        if (!validated.ok) {
+          throw new AppError(400, validated.code, validated.message);
+        }
+        console.log(`[qa] req=${reqId} match=${matchId} user=${userTag} stage=validate_ok questionLen=${validated.question.length}`);
+
+        stage = 'rate_limit';
+        const rateCheck = qaRateLimiter.checkAndConsume(authReq.user.id);
+        if (!rateCheck.allowed) {
+          res.setHeader('Retry-After', String(rateCheck.retryAfterSeconds));
+          throw new AppError(
+            429,
+            'RATE_LIMITED',
+            'Too many questions sent recently. Please wait a moment and try again.',
+          );
+        }
+        console.log(`[qa] req=${reqId} match=${matchId} user=${userTag} stage=rate_limit_ok`);
+
+        stage = 'context';
+        const pool = deps.getDbPool();
+        const context = await getMatchQaContext(pool, matchId);
+        contextOk = true;
+        console.log(
+          `[qa] req=${reqId} match=${matchId} user=${userTag} stage=context_ok seq=${context.match.seq} balls=${context.totalBallsRecorded} status=${context.match.status}`,
+        );
+
+        stage = 'answer';
+        const qaGenerator = deps.getQaAiGenerator?.() ?? deps.getAiGenerator?.() ?? null;
+        const answer: MatchQaResponse = await answerMatchQuestion({
+          question: validated.question,
+          context,
+          aiGenerator: qaGenerator,
+          modelRoute: deps.resolveQaGenerator
+            ? {
+                primaryModel: deps.env.geminiQaModel,
+                fallbackModels: deps.env.geminiQaFallbackModels,
+                maxFallbackAttempts: deps.env.aiPolicy.maxFallbackAttempts,
+              }
+            : undefined,
+          resolveGenerator: deps.resolveQaGenerator,
+          pool,
+          policy: deps.env.aiPolicy,
+          qaCache,
+          availabilityTracker: deps.availabilityTracker,
+          trace,
+          onDiagnostic: (msg) => console.log(`[qa] req=${reqId} ${msg}`),
+        });
+
+        const elapsedMs = Date.now() - startedAt;
+        console.log(
+          `[qa] req=${reqId} match=${matchId} user=${userTag} stage=done contextOk=${contextOk} path=${trace.path} budget=${trace.budget} model=${trace.model ?? 'none'} geminiCalled=${trace.geminiCalled} fallback=${trace.usedFallback} errorCode=${trace.errorCode ?? 'none'} http=${trace.httpStatus ?? 'none'} source=${answer.source} groundedSeq=${answer.groundedSeq} answerLen=${answer.answer.length} status=200 ms=${elapsedMs}`,
+        );
+        res.status(200).json(answer);
+      } catch (err) {
+        const elapsedMs = Date.now() - startedAt;
+        const status = err instanceof AppError ? err.statusCode : 500;
+        const code = err instanceof AppError ? err.code : sanitizeDbError(err).code;
+        console.warn(
+          `[qa] req=${reqId} match=${safeMatch} user=${userTag} stage=${stage} contextOk=${contextOk} errorCode=${code} status=${status} ms=${elapsedMs}`,
+        );
+        next(err);
+      }
+    },
+  );
 
   // Strictly admin-only AI budget & usage monitoring endpoint.
   // Never exposes API keys, credentials, or user prompts.

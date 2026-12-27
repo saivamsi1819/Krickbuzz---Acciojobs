@@ -49,8 +49,8 @@ export const CHAT_RATE_LIMIT_MIN_INTERVAL_MS = 1_000;
 /** Stage 4 AI defaults, model routing, and free-tier quota budgets (server-only). */
 export const DEFAULT_GEMINI_MODEL = 'gemini-helium' as const;
 export const DEFAULT_GEMINI_COMMENTARY_MODEL = 'gemini-3.5-flash-lite' as const;
-export const DEFAULT_GEMINI_QA_MODEL = 'gemini-helium' as const;
-export const DEFAULT_GEMINI_QA_FALLBACK_MODELS: readonly string[] = ['gemini-3.5-flash-lite'];
+export const DEFAULT_GEMINI_QA_MODEL = 'gemini-3.5-flash-lite' as const;
+export const DEFAULT_GEMINI_QA_FALLBACK_MODELS: readonly string[] = ['gemini-helium'];
 export const AI_REQUEST_TIMEOUT_MS = 8_000;
 export const AI_COMMENTARY_MAX_LENGTH = 500;
 export const AI_COMMENTARY_MAX_OUTPUT_TOKENS = 96;

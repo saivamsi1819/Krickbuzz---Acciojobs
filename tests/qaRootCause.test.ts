@@ -208,12 +208,12 @@ describe('Match Q&A root-cause regressions', () => {
     assert.equal(hydrogen, undefined);
   });
 
-  it('defaults GEMINI_QA_FALLBACK_MODELS to gemini-3.5-flash-lite when unset and deduplicates', () => {
+  it('defaults GEMINI_QA_MODEL to gemini-3.5-flash-lite and GEMINI_QA_FALLBACK_MODELS to gemini-helium when unset', () => {
     const defaults = loadServerEnv({});
-    assert.equal(defaults.geminiQaModel, 'gemini-helium');
-    assert.deepEqual(defaults.geminiQaFallbackModels, ['gemini-3.5-flash-lite']);
+    assert.equal(defaults.geminiQaModel, 'gemini-3.5-flash-lite');
+    assert.deepEqual(defaults.geminiQaFallbackModels, ['gemini-helium']);
 
-    const samePrimary = loadServerEnv({ GEMINI_QA_MODEL: 'gemini-3.5-flash-lite' });
+    const samePrimary = loadServerEnv({ GEMINI_QA_MODEL: 'gemini-helium' });
     assert.deepEqual(samePrimary.geminiQaFallbackModels, []);
 
     const explicit = loadServerEnv({
@@ -229,6 +229,12 @@ describe('Match Q&A root-cause regressions', () => {
       answerQuestionDeterministically('How did Royal Strikers perform so far?', ctx),
       null,
     );
+    assert.equal(
+      answerQuestionDeterministically('Summarize how close the chase was in one sentence.', ctx),
+      null,
+    );
+    assert.ok(answerQuestionDeterministically('Runs needed to win?', ctx)?.includes('target of 181'));
+    assert.ok(answerQuestionDeterministically('What is the target?', ctx)?.includes('target of 181'));
     const batterAnswer = answerQuestionDeterministically('How did Roy perform so far?', ctx);
     assert.ok(batterAnswer?.includes('P. Roy'));
     assert.ok(batterAnswer?.includes('42 run(s)'));

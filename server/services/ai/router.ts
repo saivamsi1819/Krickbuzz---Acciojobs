@@ -236,15 +236,24 @@ export async function executeWithModelFallback(
         };
       }
       reservationId = reservation.reservationId;
+      input.onDiagnostic?.(
+        `[ai-router] feature=${input.feature} model=${generator.model} attempt=${idx} stage=budget_reserved id=${reservationId}`,
+      );
     }
 
     const startedAt = Date.now();
+    input.onDiagnostic?.(
+      `[ai-router] feature=${input.feature} model=${generator.model} attempt=${idx} stage=gemini_start`,
+    );
     try {
       const generated = await invokeWithUsage(generator, input.request);
       const sanitized = input.sanitizeText(generated.text);
       if (!sanitized) {
         throw new Error('AI_EMPTY_OUTPUT');
       }
+      input.onDiagnostic?.(
+        `[ai-router] feature=${input.feature} model=${generator.model} attempt=${idx} stage=gemini_ok ms=${Date.now() - startedAt} outTokens=${generated.outputTokens ?? 'null'} thoughtTokens=${generated.thoughtTokens ?? 'null'}`,
+      );
 
       if (input.pool && reservationId !== null) {
         await finalizeAiRequest(input.pool, {

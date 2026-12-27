@@ -566,10 +566,10 @@ function createSerializedAiBudgetPool(options?: {
 }
 
 describe('AI Optimization: Env model routing & policy config', () => {
-  it('routes commentary to gemini-3.5-flash-lite and Q&A to gemini-helium by default, preserving legacy GEMINI_MODEL fallback', () => {
+  it('routes commentary and Q&A to gemini-3.5-flash-lite by default, preserving legacy GEMINI_MODEL fallback', () => {
     const defaults = loadServerEnv({});
     assert.equal(defaults.geminiCommentaryModel, 'gemini-3.5-flash-lite');
-    assert.equal(defaults.geminiQaModel, 'gemini-helium');
+    assert.equal(defaults.geminiQaModel, 'gemini-3.5-flash-lite');
     assert.equal(defaults.aiPolicy.overSummariesEnabled, false);
     assert.equal(defaults.aiPolicy.maxCommentaryPerMatch, 30);
     assert.equal(defaults.aiPolicy.maxQaPerMatch, 15);
