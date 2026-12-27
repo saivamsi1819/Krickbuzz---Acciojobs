@@ -7,12 +7,13 @@ Krikbuzz Live is a 3-day full-stack engineering project delivering a real-time c
 ## Fixed Constraints
 
 - No paid services, paid trials, credit cards, billing activation, or paid API usage.
-- Modular monolith architecture (no microservices, no Redis, no extra hosting providers).
+- Modular monolith architecture (no microservices, no extra hosting providers).
+- Mandatory **Redis Pub/Sub** via Render Key Value Free (`REDIS_URL`) for cross-instance WebSocket broadcasting (PostgreSQL remains authoritative).
 - Backend is the sole source of truth for match state, scoring, predictions, chat, and AI.
-- Match ID is `"demo"`.
+- **At most one current demo match** exists at a time (unique ID prefixed with `DEMO_MATCH_ID`, starting at `seq = 0`); starting a new demo match explicitly deletes the previous demo match and its deliveries first.
 - Simulator cadence: 1 delivery every 3 seconds while the server is active.
-- Persist-before-broadcast guarantee for every delivery.
-- Cold-start/restart recovery resumes from PostgreSQL sequence without resetting scores or emitting an overdue backlog.
+- Persist-before-broadcast guarantee: commit to PostgreSQL first, then publish to Redis Pub/Sub.
+- Cold-start/restart recovery reuses the current demo match from PostgreSQL (even if completed) without resetting scores or emitting an overdue backlog.
 - Supabase Free PostgreSQL accessed only from the backend via a connection pool.
 - Gemini API free tier only (if available), with deterministic fallbacks.
 
@@ -20,7 +21,7 @@ Krikbuzz Live is a 3-day full-stack engineering project delivering a real-time c
 
 ### Day 1 — Foundation, Database & Core Live Match
 
-#### Stage 0: Foundation & Contracts (Current)
+#### Stage 0: Foundation & Contracts (Completed)
 - **Deliverables:**
   - Repository structure for modular monolith.
   - All 7 authoritative project documents.
@@ -32,85 +33,56 @@ Krikbuzz Live is a 3-day full-stack engineering project delivering a real-time c
   - Minimal responsive React shell with Krikbuzz Live identity.
   - Build, dev, start, lint, and test scripts.
   - Automated smoke tests for `/api/health` and `/ws`.
-- **Acceptance Criteria:**
-  - `npm run build` succeeds.
-  - `npm run lint` succeeds.
-  - `GET /api/health` returns HTTP 200 with exact body `{"status":"ok"}`.
-  - Frontend shell loads cleanly on desktop and mobile viewports.
-  - WebSocket client connects to `/ws` and receives `system:connected`.
-  - No secrets in source control or frontend code.
+- **Acceptance Criteria:** Met.
 
-#### Stage 1: Database Schema & Migrations
+#### Stage 1: Backend, Authentication & Persistent Cricket Engine (Completed)
 - **Deliverables:**
-  - Idempotent SQL migrations under `server/db/migrations/` matching `docs/DATABASE.md`.
-  - Migration runner script callable via CLI.
-  - Health/readiness database connectivity check (separate from `/api/health` exact contract if needed — see `API_CONTRACT.md`).
-  - Seed logic for `matchId = "demo"`.
-- **Acceptance Criteria:**
-  - Fresh Supabase Free PostgreSQL instance migrates cleanly and idempotently.
-  - Match `"demo"` row exists with sequence `0`.
+  - Idempotent versioned SQL migration (`001_initial_schema.sql`) and advisory-locked runner (`server/db/migrate.ts`).
+  - RLS enabled (deny-by-default) on `schema_migrations`, `users`, `matches`, `deliveries`.
+  - Auth: `POST /api/auth/signup` (forced `'fan'`), `POST /api/auth/login`, `bcryptjs`, HS256 JWT (`JWT_SECRET >= 32` chars), CLI-only `admin:promote`.
+  - Pure cricket scoring engine (`server/services/match/scoring.ts`) and transactional repository (`server/services/match/repository.ts`).
+  - Persistent single-timer `DemoMatchSimulator` (`server/services/simulator/`) with restart recovery and zero catch-up backlog.
+  - Endpoints: `GET /api/health`, `GET /api/matches`, `GET /api/matches/:id/balls?since=<seq>`, admin-only `POST /api/matches/:id/simulate`.
+- **Acceptance Criteria:** Met.
 
-#### Stage 2: Cricket Simulator, Match State & Live Feed
+#### Stage 2: WebSocket Ball Fan-out, Replay, Single Demo Match & Mandatory Redis Pub/Sub (Implemented)
 - **Deliverables:**
-  - Deterministic/seeded cricket delivery simulator running every 3 seconds when active.
-  - Pure score/over/wicket/innings calculation module (`server/services/match/`).
-  - Transactional persist-before-broadcast pipeline for each delivery.
-  - Startup recovery from PostgreSQL: reads latest `sequence` and snapshot, resumes normally with no backlog replay.
-  - REST endpoints: `GET /api/match/demo`, `GET /api/match/demo/balls`.
-  - WebSocket broadcasts for `match:snapshot` and `ball:recorded`.
-  - Live scoreboard and ball-by-ball feed UI (mobile-first, tabular numerals, reconnect resync).
+  - Cleaned up all legacy demo matches (`demo`, `demo-2`, `demo-3`) and `706` associated deliveries; enforces single-current-demo-match policy going forward.
+  - Development-only `POST /api/dev/demo-match/reset` and **Start New Demo Match** button in `DevDiagnosticsPanel` (excluded in production).
+  - Mandatory Redis Pub/Sub coordinator (`server/redis/pubsub.ts`) using `redis` (`node-redis`) with separate publisher/subscriber connections, `REDIS_URL` validation, dedup window, match isolation, and safe degraded status (`GET /api/realtime/status`).
+  - Race-free WebSocket hub at `/ws?matchId=<id>&since=<seq>` with PostgreSQL replay buffering and `demo:reset` fan-out.
+  - Mobile-first React live scoreboard and oldest-to-newest ball-by-ball feed UI.
 - **Acceptance Criteria:**
-  - Restarting the server preserves score, wickets, overs, and sequence number.
-  - Reconnecting clients resync cleanly without duplicate balls.
-  - Unit tests cover over rollover, extras, wickets, innings transition, and match completion/reset rules.
+  - Reconnecting clients recover missed deliveries from PostgreSQL without duplicates or gaps.
+  - Production bundle excludes development diagnostics and reset controls.
 
-### Day 2 — Auth, Community & Engagement
+### Day 2 — Community & Engagement
 
-#### Stage 3: Authentication & Authorization
+#### Stage 3: Predictions, Leaderboard & Fan Chat (Implemented)
 - **Deliverables:**
-  - Registration, login, logout, and current-user endpoints.
-  - Password hashing using Node `crypto.scrypt` with per-user random salt.
-  - Server-verified session tokens (exact transport strategy documented in `DESIGN_DECISIONS.md` and `API_CONTRACT.md`).
-  - Auth middleware protecting mutation routes (predictions, chat, AI Q&A if rate-limited per user).
-  - Sign-in/sign-up UI with inline validation.
+  - Additive migration `002_stage3_predictions_chat.sql` (`predictions` and `chat_messages`, RLS enabled with zero public policies).
+  - Over predictions (`0-5`, `6-10`, `11+`) using 1-based cricket over numbers mapped to 0-based `deliveries.over_number`, locked server-side before the first legal or illegal delivery, settled idempotently (+10 pts won / 0 lost or void).
+  - Match-specific leaderboard computed directly from persisted settled predictions with standard competition ranking (`RANK()`) and deterministic tie-breaking.
+  - Persistent fan chat with server-side validation, moderation, per-user sliding-window rate limiting (`429`), pagination, XSS-safe plain-text rendering, match-room-isolated WebSocket broadcasting, and Redis Pub/Sub coordination.
+  - Responsive React panels: `AuthBar`, `PredictionsPanel`, `LeaderboardPanel`, `ChatPanel`.
 - **Acceptance Criteria:**
-  - Passwords are never stored or logged in plaintext.
-  - Protected routes reject unauthenticated requests with `401`.
-  - Expired or revoked sessions are rejected.
-
-#### Stage 4: Predictions, Leaderboard & Fan Chat
-- **Deliverables:**
-  - Per-over or per-ball outcome predictions with server-side window validation and settlement after persisted deliveries.
-  - Leaderboard aggregation query with pagination and tie-breaking.
-  - Fan chat persisted to PostgreSQL and broadcast over `/ws` with input validation, safe text rendering, and rate limiting.
-  - UI panels for predictions, leaderboard, and live fan chat.
-- **Acceptance Criteria:**
-  - Late or duplicate predictions are rejected server-side.
-  - Prediction settlement is idempotent across restarts.
+  - Late or duplicate predictions are rejected server-side (`409`).
+  - Prediction settlement is idempotent across restarts and avoids double-awarding.
   - Chat renders user content as plain text (XSS-safe).
 
 ### Day 3 — AI Layer, Hardening & Free Deployment
 
-#### Stage 5: AI Commentary & Grounded Match Q&A
+#### Stage 4: AI Commentary, Grounded Match Q&A & Redis Verification (Implemented)
 - **Deliverables:**
-  - Backend AI service abstraction using Gemini API free tier (`@google/genai`) when `GEMINI_API_KEY` is configured.
-  - Deterministic template/rule-based fallback for commentary and grounded Q&A when key is missing, disabled, or quota-exhausted.
-  - Strict grounding against persisted match state and recent deliveries (no fabricated scores).
-  - Optional commentary attachment and `POST /api/match/demo/qa` endpoint.
-- **Acceptance Criteria:**
-  - App functions identically with no `GEMINI_API_KEY` set (using deterministic fallbacks).
-  - AI Q&A never invents player stats or events outside the persisted match record.
-
-#### Stage 6: Polish, Testing, Retention & Render Deployment
-- **Deliverables:**
-  - Retention cleanup job/helper respecting Supabase Free 500 MB limits.
-  - Comprehensive unit & integration test pass.
-  - Render Free Web Service deployment verification (single origin REST + WS).
-  - Final documentation sync (`CONTINUITY.md`, `README.md`).
-- **Acceptance Criteria:**
-  - Production build serves SPA, REST API, and `/ws` from one Render Free service.
-  - Health check passes continuously on `/api/health`.
-  - Mobile and desktop UI verified with zero console errors or overflow.
+  - Additive migration `003_stage4_ai_commentary.sql` (`delivery_commentary`, composite FK to `deliveries(match_id, seq)`, RLS enabled with zero public policies).
+  - Backend AI service (`server/services/ai/`) using `@google/genai` Interactions API (`gemini-helium`, configurable via `GEMINI_MODEL`, `store: false`, `thinking_level: 'minimal'`, `8s` timeout) with deterministic fallbacks on missing key, timeout, error, or blank output.
+  - Non-blocking post-commit commentary generation, idempotent persistence, Redis `commentary:added` Pub/Sub channel + match-room-isolated WebSocket delivery.
+  - Authenticated, rate-limited (`5 / 30s`) Match Q&A (`POST /api/matches/:id/qa`) grounded strictly in match-isolated PostgreSQL state, with deterministic factual responders and prompt-injection delimiters (`<user_question>`).
+  - UI updates: commentary display with honest `AI` vs `Fallback` badges in `BallFeed` and authenticated `MatchQaPanel`.
+- **Verification Status:**
+  - Automated AI, Q&A, fallback, isolation, and mocked Redis Pub/Sub tests added.
+  - **AI Usage Optimization & Free-Tier Quota Protection:** Implemented hybrid commentary (instant deterministic on every delivery + selective non-blocking Gemini upgrade on key events), model routing (`gemini-3.5-flash-lite` for commentary, `gemini-helium` for Q&A — both verified live on free-tier key), compact prompts, state-fingerprinted Q&A caching, PostgreSQL-backed multi-instance budget manager (`004_ai_budget_and_usage.sql`, pending `npm run db:migrate` against live DB where `DATABASE_URL` is configured), and admin-only `GET /api/admin/ai/usage`.
+  - Real Redis connectivity against the configured Render Internal URL (`redis://red-...:6379`) failed DNS lookup (`ENOTFOUND`) from the Google AI Studio runtime; live multi-instance Redis verification remains pending deployment inside Render's private network (or an externally reachable TLS `rediss://` URL).
 
 ## Priorities
 

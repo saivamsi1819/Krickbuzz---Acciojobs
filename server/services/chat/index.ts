@@ -3,18 +3,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-/**
- * Fan chat module boundary.
- * Planned for Stage 4 (persisted messages, rate limits, safe plain-text broadcast).
- */
-export interface ChatModuleStatus {
-  readonly module: 'chat';
-  readonly stage: 4;
-  readonly implemented: false;
-}
+export { validateAndModerateChatMessage } from './moderation.ts';
+export type { ModerationResult } from './moderation.ts';
 
-export const CHAT_MODULE_STATUS: ChatModuleStatus = {
-  module: 'chat',
-  stage: 4,
-  implemented: false,
-};
+export { ChatRateLimiter } from './rateLimit.ts';
+export type { ChatRateLimiterOptions, RateLimitCheckResult } from './rateLimit.ts';
+
+export { createChatMessage, getChatHistory } from './repository.ts';
+export type { CreateChatMessageInput } from './repository.ts';

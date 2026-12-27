@@ -3,18 +3,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-/**
- * Authentication and authorization module boundary.
- * Planned for Stage 3 (registration, login, scrypt hashing, session checks).
- */
-export interface AuthModuleStatus {
-  readonly module: 'auth';
-  readonly stage: 3;
-  readonly implemented: false;
-}
-
-export const AUTH_MODULE_STATUS: AuthModuleStatus = {
-  module: 'auth',
-  stage: 3,
-  implemented: false,
-};
+export { signAccessToken, verifyAccessToken } from './jwt.ts';
+export { createRequireAuth, requireRole } from './middleware.ts';
+export type { AuthenticatedRequest } from './middleware.ts';
+export { hashPassword, verifyPassword } from './password.ts';
+export {
+  getUserById,
+  loginUser,
+  normalizeEmail,
+  promoteUserToAdminByEmail,
+  signupUser,
+} from './service.ts';

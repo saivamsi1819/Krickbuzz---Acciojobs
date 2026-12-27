@@ -1,16 +1,126 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
   --font-display: "Archivo", ui-sans-serif, system-ui, sans-serif;
   --font-sans: "DM Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+:root {
+  --kb-canvas: #f3f6f8;
+  --kb-surface: #ffffff;
+  --kb-surface-muted: #f1f5f7;
+  --kb-surface-hover: #e8eef2;
+  --kb-border: rgba(15, 23, 42, 0.1);
+  --kb-border-strong: rgba(15, 23, 42, 0.18);
+  --kb-ink: #0f172a;
+  --kb-ink-secondary: #334155;
+  --kb-ink-muted: #64748b;
+
+  /* Cricket brand accent — crisp stadium teal / emerald */
+  --kb-accent: #0f766e;
+  --kb-accent-hover: #0d625c;
+  --kb-accent-soft: #e6f6f4;
+  --kb-accent-ink: #0f766e;
+
+  /* Semantic state tokens */
+  --kb-live: #dc2626;
+  --kb-live-soft: #fef2f2;
+  --kb-danger: #b91c1c;
+  --kb-danger-soft: #fef2f2;
+  --kb-warning: #b45309;
+  --kb-warning-soft: #fffbeb;
+  --kb-info: #0369a1;
+  --kb-info-soft: #f0f9ff;
+
+  /* Hero scoreboard surface (light mode: crisp sky-slate tint inspired by sports apps) */
+  --kb-hero-bg: #0f172a;
+  --kb-hero-surface: #1e293b;
+  --kb-hero-ink: #f8fafc;
+  --kb-hero-muted: #94a3b8;
+  --kb-hero-accent: #2dd4bf;
+  --kb-hero-border: rgba(248, 250, 252, 0.12);
+
+  /* Chart tokens */
+  --kb-chart-team1: #0284c7;
+  --kb-chart-team2: #d97706;
+  --kb-chart-grid: rgba(15, 23, 42, 0.08);
+  --kb-chart-axis: #64748b;
+  --kb-chart-wicket: #dc2626;
+}
+
+.dark {
+  --kb-canvas: #0b0f14;
+  --kb-surface: #141a22;
+  --kb-surface-muted: #1b232e;
+  --kb-surface-hover: #222c3a;
+  --kb-border: rgba(226, 232, 240, 0.1);
+  --kb-border-strong: rgba(226, 232, 240, 0.18);
+  --kb-ink: #f1f5f9;
+  --kb-ink-secondary: #cbd5e1;
+  --kb-ink-muted: #94a3b8;
+
+  /* Vibrant teal-sky accent calibrated for dark slate legibility */
+  --kb-accent: #14b8a6;
+  --kb-accent-hover: #2dd4bf;
+  --kb-accent-soft: rgba(20, 184, 166, 0.14);
+  --kb-accent-ink: #2dd4bf;
+
+  --kb-live: #ef4444;
+  --kb-live-soft: rgba(239, 68, 68, 0.16);
+  --kb-danger: #f87171;
+  --kb-danger-soft: rgba(239, 68, 68, 0.14);
+  --kb-warning: #fbbf24;
+  --kb-warning-soft: rgba(245, 158, 11, 0.14);
+  --kb-info: #38bdf8;
+  --kb-info-soft: rgba(56, 189, 248, 0.14);
+
+  /* Hero scoreboard surface (dark mode: rich midnight stadium card with crisp contrast) */
+  --kb-hero-bg: #111b27;
+  --kb-hero-surface: #1a2838;
+  --kb-hero-ink: #f8fafc;
+  --kb-hero-muted: #94a3b8;
+  --kb-hero-accent: #5eead4;
+  --kb-hero-border: rgba(94, 234, 212, 0.18);
+
+  --kb-chart-team1: #38bdf8;
+  --kb-chart-team2: #fbbf24;
+  --kb-chart-grid: rgba(226, 232, 240, 0.09);
+  --kb-chart-axis: #94a3b8;
+  --kb-chart-wicket: #ef4444;
 }
 
 @layer base {
   html,
   body {
-    background-color: #f4f7f5;
-    color: #0b2419;
-    font-family: "DM Sans", ui-sans-serif, system-ui, sans-serif;
+    background-color: var(--kb-canvas);
+    color: var(--kb-ink);
+    font-family: var(--font-sans);
     -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    overflow-x: hidden;
   }
+
+  button,
+  a,
+  select,
+  input,
+  textarea {
+    -webkit-tap-highlight-color: transparent;
+  }
+}
+
+/* Smooth subtle scrollbars for horizontal tab bars and feeds */
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* Respect safe-area insets on notched mobile devices */
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
 }
